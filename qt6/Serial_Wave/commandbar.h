@@ -59,30 +59,4 @@ private:
     bool m_connected = false;
     bool m_applying = false;
 };
-
-class CanCommandBar : public QWidget
-{
-    Q_OBJECT
-public:
-    explicit CanCommandBar(QWidget *parent = nullptr);
-    void setConnected(bool connected);
-    void rememberQueuedSendId(quint32 id);
-    QString sendIdText() const;
-    void setConfiguredSendId(const QString &text);
-signals:
-    void commandSubmitted(quint32 id, const QByteArray &payload);
-
-private:
-    QByteArray commandPayload(QString &error, qsizetype *parameterCount = nullptr) const;
-    void updateEditor();
-    void submit();
-    void openNumberConverter();
-
-    QLineEdit *m_sendId;
-    QLineEdit *m_command;
-    QLineEdit *m_parameters;
-    QPushButton *m_send;
-    QLabel *m_feedback;
-    bool m_connected = false;
-};
 #endif

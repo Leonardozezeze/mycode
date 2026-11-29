@@ -4,6 +4,7 @@ use core::fmt::{self, Write};
 use embassy_stm32::can::Frame;
 
 mod actuator_commands;
+mod automatic_commands;
 mod can_commands;
 mod speed_commands;
 mod system;
@@ -21,6 +22,7 @@ static COMMANDS: &[Command] = &[
     speed_commands::ENCODER,
     speed_commands::STOP,
     actuator_commands::ACTUATOR,
+    automatic_commands::AUTOMODE,
 ];
 
 pub(in crate::runtime) use can_commands::bind_can1;

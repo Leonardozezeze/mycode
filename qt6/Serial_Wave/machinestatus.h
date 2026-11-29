@@ -16,6 +16,7 @@ struct MachineStatus
     double  rpmTarget    = qQNaN();   // 设定转速 rpm
     double  current      = qQNaN();   // 电机电流 A
     double actuatorPosition = qQNaN();
+    double actuatorPositionMm = qQNaN();
     ActuatorState actuatorState = ActuatorState::Unknown;
     bool    running      = false;     // 电机运行中
     bool    alarm        = false;     // 报警状态

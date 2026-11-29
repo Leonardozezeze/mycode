@@ -1,6 +1,6 @@
 #include "mainwindow.h"
-#include "canframe.h"
 #include "canpanel.h"
+#include "canopen/canopenconsole.h"
 #include "configstatuspanel.h"
 #include "wavepanel.h"
 #include "logpanel.h"
@@ -9,9 +9,9 @@
 #include "shellcommanddialog.h"
 #include "commandbar.h"
 #include "recordingpanel.h"
-#include "protocolparser.h"
 #include "statuspanel.h"
 #include <QBoxLayout>
+#include <QCoreApplication>
 #include <QDockWidget>
 #include <QMenuBar>
 #include <QStatusBar>
@@ -19,6 +19,7 @@
 #include <QCloseEvent>
 #include <QMessageBox>
 #include <QFileInfo>
+#include <memory>
 #include <QTimer>
 #include <QSplitter>
 #include <QScreen>
@@ -63,7 +64,7 @@ QSize defaultWindowSize(QScreen *screen)
 } // namespace
 
 MainWindow::MainWindow(QWidget *parent)
-    : QMainWindow(parent), m_parser(std::make_unique<ProtocolParser>())
+    : QMainWindow(parent)
 {
     setWindowTitle(tr("迹波 · 设备数据采集与波形分析"));
     resize(defaultWindowSize(QGuiApplication::primaryScreen()));
@@ -72,9 +73,8 @@ MainWindow::MainWindow(QWidget *parent)
     layout->setContentsMargins(8, 8, 8, 8);
     layout->setSpacing(8);
     auto *config = new ConfigStatusPanel(central);
-    auto *sensorCan = config->canPanel();
+    auto *canBus = config->canPanel();
     auto *consoleUart = config->consoleSerialPanel();
-    auto *consoleCan = config->consoleCanPanel();
     m_statusPanel = config->statusPanel();
     m_recordingPanel = config->recordingPanel();
     m_wavePanel = new WavePanel(central);
@@ -98,7 +98,7 @@ MainWindow::MainWindow(QWidget *parent)
     tabs->setAccessibleName(tr("控制台模式"));
     const int uartTab = tabs->addTab(tr("UART"));
     const int terminalTab = tabs->addTab(tr("UART 终端"));
-    const int canTab = consoleCan ? tabs->addTab(tr("CAN")) : -1;
+    const int canopenTab = tabs->addTab(tr("CANopen"));
     const int quickTab = tabs->addTab(tr("快速设置"));
     consoleLayout->addWidget(tabs);
 
@@ -108,10 +108,7 @@ MainWindow::MainWindow(QWidget *parent)
     auto *commandLayout = new QVBoxLayout(commandPage);
     commandLayout->setContentsMargins(0, 0, 0, 0);
     commandLayout->setSpacing(10);
-    auto *editors = new QStackedWidget(commandPage);
-    editors->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
-    m_commandBar = new CommandBar(editors);
-    editors->addWidget(m_commandBar);
+    m_commandBar = new CommandBar(commandPage);
     const auto queueConsoleUart = [this, consoleUart](const QByteArray &payload)
     {
         const qint64 written = consoleUart->sendData(payload);
@@ -122,12 +119,8 @@ MainWindow::MainWindow(QWidget *parent)
         return false;
     };
     auto *shellCommands = new ShellCommandDialog(this);
-    using ShellTransport = ShellCommandDialog::Transport;
-    shellCommands->setConnected(ShellTransport::Uart, consoleUart->isOpen());
-    connect(consoleUart, &SerialPanel::connectionChanged, shellCommands, [shellCommands](bool connected)
-    {
-        shellCommands->setConnected(ShellTransport::Uart, connected);
-    });
+    shellCommands->setConnected(consoleUart->isOpen());
+    connect(consoleUart, &SerialPanel::connectionChanged, shellCommands, &ShellCommandDialog::setConnected);
     connect(consoleUart, &SerialPanel::dataReceived, shellCommands, &ShellCommandDialog::receive);
     connect(shellCommands, &ShellCommandDialog::queryRequested, this, [this, shellCommands, queueConsoleUart]
     {
@@ -138,15 +131,14 @@ MainWindow::MainWindow(QWidget *parent)
     });
     auto *getShellCommands = new QPushButton(tr("获取命令列表…"), commandPage);
     getShellCommands->setObjectName("getShellCommands");
-    getShellCommands->setToolTip(tr("通过控制台 UART 或 CAN 向下位机读取 shell-info"));
+    getShellCommands->setToolTip(tr("通过控制台 UART 向下位机读取 shell-info"));
     getShellCommands->setProperty("compactAction", true);
-    connect(getShellCommands, &QPushButton::clicked, shellCommands, [shellCommands, tabs, canTab]
+    connect(getShellCommands, &QPushButton::clicked, shellCommands, [shellCommands]
     {
         shellCommands->show();
         shellCommands->raise();
         shellCommands->activateWindow();
-        shellCommands->queryPreferred(tabs->currentIndex() == canTab ? ShellTransport::Can
-                                                                    : ShellTransport::Uart);
+        shellCommands->query();
     });
     connect(consoleUart, &SerialPanel::connectionChanged, tabs, [this, tabs, uartTab, terminalTab](bool connected)
     {
@@ -154,151 +146,6 @@ MainWindow::MainWindow(QWidget *parent)
         tabs->setTabText(uartTab, connected ? tr("UART · 在线") : tr("UART"));
         tabs->setTabToolTip(terminalTab, connected ? tr("UART 已连接") : tr("请先连接控制台 UART"));
     });
-
-    auto *configureCanIds = new QAction(tr("CAN ID 配置…"), this);
-    configureCanIds->setObjectName("configureCanIdsAction");
-    if (consoleCan)
-    {
-        auto *canCommands = new CanCommandBar(editors);
-        editors->addWidget(canCommands);
-        connect(consoleCan, &CanPanel::connectionChanged, shellCommands, [shellCommands](bool connected)
-        {
-            shellCommands->setConnected(ShellTransport::Can, connected);
-        });
-        connect(consoleCan, &CanPanel::frameReceived, shellCommands, &ShellCommandDialog::receiveCan);
-        connect(shellCommands, &ShellCommandDialog::canPageRequested, this,
-                [this, shellCommands, consoleCan, canCommands, txId = std::optional<quint32>{}]
-                (const QByteArray &payload) mutable
-                {
-                    const bool first = payload[1] == '\0' && payload[2] == '\0';
-                    if (first)
-                        txId = parseStandardCanId(canCommands->sendIdText());
-                    if (!txId)
-                    {
-                        shellCommands->sendFailed(tr("请先填写有效的 CAN Shell 发送 ID。"));
-                        return;
-                    }
-                    const auto error = consoleCan->sendCommand(*txId, payload);
-                    if (!error.isEmpty())
-                    {
-                        LogPanel::warning(tr("CAN shell-info 发送失败：%1").arg(error));
-                        shellCommands->sendFailed(error);
-                    }
-                    else if (first)
-                        logConsoleTransmission(tr("已排队 [CAN] %1 · shell-info (0x05)")
-                                                   .arg(formatStandardCanId(*txId)));
-                });
-        connect(consoleCan, &CanPanel::connectionChanged, tabs,
-                [canCommands, tabs, canTab](bool connected)
-                {
-                    canCommands->setConnected(connected);
-                    tabs->setTabText(canTab, connected ? tr("CAN · 在线") : tr("CAN"));
-                });
-        connect(canCommands, &CanCommandBar::commandSubmitted, this,
-                [this, consoleCan, canCommands](quint32 id, const QByteArray &payload)
-                {
-                    const auto idText = formatStandardCanId(id);
-                    const auto error = consoleCan->sendCommand(id, payload);
-                    if (!error.isEmpty())
-                    {
-                        LogPanel::warning(tr("CAN %1 发送失败：%2").arg(idText, error));
-                        return;
-                    }
-
-                    canCommands->rememberQueuedSendId(id);
-                    const auto message = tr("已排队 [CAN] %1 [%2] %3")
-                                             .arg(idText)
-                                             .arg(payload.size())
-                                             .arg(QString::fromLatin1(payload.toHex(' ').toUpper()));
-                    logConsoleTransmission(message);
-                });
-        connect(configureCanIds, &QAction::triggered, this, [this, sensorCan, consoleCan, canCommands]
-        {
-            QDialog dialog(this);
-            dialog.setObjectName("canIdConfigurationDialog");
-            dialog.setWindowTitle(tr("CAN ID 配置"));
-            auto *layout = new QVBoxLayout(&dialog);
-            auto *info = new QLabel(tr("0x 开头按十六进制读取，其余按十进制读取。"), &dialog);
-            layout->addWidget(info);
-
-            auto *form = new QFormLayout;
-            const auto current = sensorCan->sensorIdTexts();
-            auto *quality = new QLineEdit(current[0], &dialog);
-            auto *speed = new QLineEdit(current[1], &dialog);
-            auto *actuator = new QLineEdit(current[2], &dialog);
-            auto *tx = new QLineEdit(canCommands->sendIdText(), &dialog);
-            auto *rx = new QLineEdit(consoleCan->receiveIdText(), &dialog);
-            quality->setObjectName("canQualityId");
-            speed->setObjectName("canSpeedId");
-            actuator->setObjectName("canActuatorId");
-            tx->setObjectName("canShellTxId");
-            rx->setObjectName("canShellRxIds");
-            quality->setToolTip(tr("8 字节，小端 float32，依次为含杂率、破碎率（0～1）。"));
-            speed->setToolTip(tr("8 字节，小端 float32，依次为实际转速、目标转速（rpm）。"));
-            actuator->setToolTip(tr("5 字节，小端 float32 行程（0～100%）加 1 字节状态。"));
-            rx->setToolTip(tr("可输入多个 ID，以逗号或空格分隔。留空时接收所有标准数据帧。"));
-            form->addRow(tr("品质 · 含杂率 / 破碎率"), quality);
-            form->addRow(tr("电机 · 实际 / 目标转速"), speed);
-            form->addRow(tr("推杆 · 行程 / 状态"), actuator);
-            form->addRow(tr("CAN Shell · 发送 ID"), tx);
-            form->addRow(tr("CAN Shell · 接收 ID"), rx);
-            layout->addLayout(form);
-
-            auto *feedback = new QLabel(&dialog);
-            feedback->setWordWrap(true);
-            layout->addWidget(feedback);
-            auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dialog);
-            auto *defaults = buttons->addButton(tr("恢复默认"), QDialogButtonBox::ResetRole);
-            layout->addWidget(buttons);
-            const auto canEdit = [sensorCan, consoleCan]
-            { return sensorCan->canConfigureIds() && consoleCan->canConfigureIds(); };
-            const bool editable = canEdit();
-            for (auto *edit : {quality, speed, actuator, tx, rx})
-                edit->setReadOnly(!editable);
-            defaults->setEnabled(editable);
-            buttons->button(QDialogButtonBox::Save)->setEnabled(editable);
-            if (!editable)
-                feedback->setText(tr("断开传感 CAN 和控制台 CAN 后可修改。"));
-            connect(defaults, &QPushButton::clicked, &dialog, [=]
-            {
-                quality->setText(formatStandardCanId(defaultCanQualityId));
-                speed->setText(formatStandardCanId(defaultCanSpeedId));
-                actuator->setText(formatStandardCanId(defaultCanActuatorId));
-                tx->setText(formatStandardCanId(defaultCanCommandId));
-                rx->setText(formatStandardCanId(defaultCanReplyId));
-                feedback->clear();
-            });
-            connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-            connect(buttons, &QDialogButtonBox::accepted, &dialog, [=, &dialog]
-            {
-                if (!canEdit())
-                {
-                    feedback->setText(tr("断开传感 CAN 和控制台 CAN 后可修改。"));
-                    return;
-                }
-                const std::array<QString, 3> texts{quality->text().trimmed(), speed->text().trimmed(),
-                                                   actuator->text().trimmed()};
-                QString error;
-                CanPanel::parseSensorIds(texts, error);
-                if (error.isEmpty())
-                    CanPanel::parseConsoleIds(rx->text(), error);
-                if (error.isEmpty() && !parseStandardCanId(tx->text()))
-                    error = tr("发送 ID 须为十进制 0～2047 或 0x000～0x7FF。");
-                if (!error.isEmpty())
-                {
-                    feedback->setText(error);
-                    return;
-                }
-                sensorCan->setSensorIdTexts(texts);
-                consoleCan->setConsoleReceiveIdText(rx->text().trimmed());
-                canCommands->setConfiguredSendId(tx->text().trimmed());
-                dialog.accept();
-            });
-            dialog.exec();
-        });
-        connect(sensorCan, &CanPanel::idConfigurationRequested, configureCanIds, &QAction::trigger);
-        connect(consoleCan, &CanPanel::idConfigurationRequested, configureCanIds, &QAction::trigger);
-    }
 
     auto *quickSettings = new QWidget(commandPage);
     quickSettings->setObjectName("quickSettingsPage");
@@ -355,6 +202,21 @@ MainWindow::MainWindow(QWidget *parent)
         return body;
     };
 
+    const auto makeReplyLabel = [quickContent](const char *name)
+    {
+        auto *label = new QLabel(quickContent);
+        label->setObjectName(name);
+        label->setTextFormat(Qt::PlainText);
+        label->setWordWrap(true);
+        label->hide();
+        return label;
+    };
+    auto *speedReply = makeReplyLabel("quickSpeedReply");
+    auto *pwmReply = makeReplyLabel("quickPwmReply");
+    auto *pidReply = makeReplyLabel("quickPidReply");
+    auto *actuatorReply = makeReplyLabel("quickActuatorReply");
+    auto *autoModeReply = makeReplyLabel("quickAutoModeReply");
+
     auto *fields = new QGridLayout;
     fields->setColumnStretch(1, 1);
     addCard(tr("电机运行"))->addLayout(fields);
@@ -374,6 +236,7 @@ MainWindow::MainWindow(QWidget *parent)
     fields->addWidget(speed, 0, 1);
     fields->addWidget(setSpeed, 0, 2);
     fields->addWidget(readSpeed, 0, 3);
+    fields->addWidget(speedReply, 1, 1, 1, 3);
 
     auto *pwmLabel = new QLabel(tr("手动 PWM"), quickSettings);
     auto *pwm = new QSpinBox(quickSettings);
@@ -383,9 +246,10 @@ MainWindow::MainWindow(QWidget *parent)
     pwmLabel->setBuddy(pwm);
     auto *setPwm = new QPushButton(tr("设置"), quickSettings);
     setPwm->setObjectName("quickSetPwm");
-    fields->addWidget(pwmLabel, 1, 0);
-    fields->addWidget(pwm, 1, 1);
-    fields->addWidget(setPwm, 1, 2);
+    fields->addWidget(pwmLabel, 2, 0);
+    fields->addWidget(pwm, 2, 1);
+    fields->addWidget(setPwm, 2, 2);
+    fields->addWidget(pwmReply, 3, 1, 1, 3);
 
     auto *pidLabel = new QLabel(tr("PID 调速"), quickSettings);
     auto *pid = new QComboBox(quickSettings);
@@ -397,14 +261,42 @@ MainWindow::MainWindow(QWidget *parent)
     setPid->setObjectName("quickSetPid");
     auto *readPid = new QPushButton(tr("读取状态"), quickSettings);
     readPid->setObjectName("quickReadPid");
-    fields->addWidget(pidLabel, 2, 0);
-    fields->addWidget(pid, 2, 1);
-    fields->addWidget(setPid, 2, 2);
-    fields->addWidget(readPid, 2, 3);
+    fields->addWidget(pidLabel, 4, 0);
+    fields->addWidget(pid, 4, 1);
+    fields->addWidget(setPid, 4, 2);
+    fields->addWidget(readPid, 4, 3);
+    fields->addWidget(pidReply, 5, 1, 1, 3);
     for (auto *button : {setSpeed, setPwm, setPid})
         button->setProperty("parameterApply", true);
     for (auto *button : {readSpeed, readPid})
         button->setText(tr("读取"));
+
+    auto *actuatorRow = new QHBoxLayout;
+    auto *actuatorLabel = new QLabel(tr("目标行程"), quickContent);
+    auto *actuatorPosition = new QDoubleSpinBox(quickContent);
+    actuatorPosition->setObjectName("quickActuatorPosition");
+    actuatorPosition->setRange(0, actuatorStrokeMm);
+    actuatorPosition->setDecimals(2);
+    actuatorPosition->setSuffix(tr(" mm"));
+    actuatorPosition->setToolTip(tr("移动到指定位置。下位机需先建立当前位置参考。"));
+    actuatorLabel->setBuddy(actuatorPosition);
+    auto *setActuator = new QPushButton(tr("设置"), quickContent);
+    setActuator->setObjectName("quickSetActuatorPosition");
+    setActuator->setProperty("parameterApply", true);
+    actuatorRow->addWidget(actuatorLabel);
+    actuatorRow->addWidget(actuatorPosition, 1);
+    actuatorRow->addWidget(setActuator);
+    auto *actuatorCard = addCard(tr("推杆行程"));
+    actuatorCard->addLayout(actuatorRow);
+    actuatorCard->addWidget(actuatorReply);
+
+    auto *autoMode = new QPushButton(tr("读取状态"), quickContent);
+    autoMode->setObjectName("quickAutoMode");
+    autoMode->setCheckable(true);
+    autoMode->setToolTip(tr("亮起表示设备确认已开启，熄灭表示已关闭。"));
+    auto *autoModeCard = addCard(tr("自动模式"));
+    autoModeCard->addWidget(autoMode);
+    autoModeCard->addWidget(autoModeReply);
 
     auto *pendingNote = new QLabel(tr("待接入参数 · 固件支持在线读写后可用"), quickContent);
     pendingNote->setObjectName("hintText");
@@ -446,50 +338,133 @@ MainWindow::MainWindow(QWidget *parent)
                                  {QStringLiteral("Kd"), {}}});
     cards->addStretch();
 
-    auto *quickFeedback = new QLabel(quickSettings);
-    quickFeedback->setObjectName("quickSettingsFeedback");
-    quickFeedback->setWordWrap(true);
-    quickFeedback->hide();
-    quickLayout->addWidget(quickFeedback);
-    const auto updateQuickConnection =
-        [setSpeed, readSpeed, setPwm, setPid, readPid, quickHint, quickFeedback](bool connected)
+    struct QuickReply
     {
-        for (auto *button : {setSpeed, readSpeed, setPwm, setPid, readPid})
-            button->setEnabled(connected);
-        quickFeedback->clear();
-        quickFeedback->hide();
+        QLabel *label = nullptr;
+        QByteArray prefix;
+        QByteArray buffer;
+    };
+    const auto reply = std::make_shared<QuickReply>();
+    auto *replyTimer = new QTimer(quickSettings);
+    replyTimer->setSingleShot(true);
+    const auto setQuickButtons =
+        [setSpeed, readSpeed, setPwm, setPid, readPid, setActuator, autoMode](bool enabled)
+    {
+        for (auto *button : {setSpeed, readSpeed, setPwm, setPid, readPid, setActuator, autoMode})
+            button->setEnabled(enabled);
+    };
+    const auto resetAutoMode = [autoMode]
+    {
+        autoMode->setProperty("stateKnown", false);
+        autoMode->setChecked(false);
+        autoMode->setText(tr("读取状态"));
+    };
+    const auto updateQuickConnection = [=](bool connected)
+    {
+        setQuickButtons(connected);
+        replyTimer->stop();
+        *reply = {};
+        resetAutoMode();
+        for (auto *label : {speedReply, pwmReply, pidReply, actuatorReply, autoModeReply})
+            label->hide();
         quickHint->setText(connected ? tr("控制台 UART 已连接")
                                      : tr("请先连接控制台 UART"));
     };
     updateQuickConnection(consoleUart->isOpen());
     connect(consoleUart, &SerialPanel::connectionChanged, quickSettings, updateQuickConnection);
-    const auto sendQuickCommand = [this, queueConsoleUart, quickFeedback](const QByteArray &command)
+    const auto sendQuickCommand = [this, queueConsoleUart, reply, replyTimer, setQuickButtons](
+        const QByteArray &command, const QByteArray &prefix, QLabel *label)
     {
+        if (reply->label)
+            return;
         if (queueConsoleUart(command + '\r'))
         {
-            quickFeedback->setText(tr("已排队 · %1").arg(QString::fromLatin1(command)));
+            reply->label = label;
+            reply->prefix = prefix;
+            setQuickButtons(false);
+            replyTimer->start(1500);
+            label->setText(tr("已排队 · 等待设备回复"));
             logConsoleTransmission(tr("已排队 [UART] ") + QString::fromLatin1(command));
         }
         else
-            quickFeedback->setText(tr("UART 发送未完整排队"));
-        quickFeedback->show();
+            label->setText(tr("UART 发送未完整排队"));
+        label->show();
     };
-    connect(setSpeed, &QPushButton::clicked, quickSettings, [speed, sendQuickCommand]
+    connect(setSpeed, &QPushButton::clicked, quickSettings, [speed, speedReply, sendQuickCommand]
     {
-        sendQuickCommand("speed " + QByteArray::number(speed->value(), 'f', 2));
+        sendQuickCommand("speed " + QByteArray::number(speed->value(), 'f', 2), "target_rpm=", speedReply);
     });
     connect(readSpeed, &QPushButton::clicked, quickSettings,
-            [sendQuickCommand] { sendQuickCommand("speed"); });
-    connect(setPwm, &QPushButton::clicked, quickSettings, [pwm, sendQuickCommand]
+            [sendQuickCommand, speedReply] { sendQuickCommand("speed", "target_rpm=", speedReply); });
+    connect(setPwm, &QPushButton::clicked, quickSettings, [pwm, pwmReply, sendQuickCommand]
     {
-        sendQuickCommand("pwm " + QByteArray::number(pwm->value()));
+        sendQuickCommand("pwm " + QByteArray::number(pwm->value()), "manual_pwm=", pwmReply);
     });
-    connect(setPid, &QPushButton::clicked, quickSettings, [pid, sendQuickCommand]
+    connect(setPid, &QPushButton::clicked, quickSettings, [pid, pidReply, sendQuickCommand]
     {
-        sendQuickCommand("pid " + pid->currentData().toByteArray());
+        sendQuickCommand("pid " + pid->currentData().toByteArray(), "pid=", pidReply);
     });
     connect(readPid, &QPushButton::clicked, quickSettings,
-            [sendQuickCommand] { sendQuickCommand("pid"); });
+            [sendQuickCommand, pidReply] { sendQuickCommand("pid", "pid=", pidReply); });
+    connect(setActuator, &QPushButton::clicked, quickSettings, [actuatorPosition, actuatorReply, sendQuickCommand]
+    {
+        sendQuickCommand("actuator goto " + QByteArray::number(actuatorPosition->value(), 'f', 2),
+                         "actuator command accepted", actuatorReply);
+    });
+    const auto requestAutoMode = [autoModeReply, sendQuickCommand](const QByteArray &command)
+    {
+        sendQuickCommand(command, "automode=", autoModeReply);
+    };
+    connect(autoMode, &QPushButton::clicked, quickSettings, [autoMode, requestAutoMode](bool checked)
+    {
+        const bool known = autoMode->property("stateKnown").toBool();
+        autoMode->setChecked(known && !checked);
+        requestAutoMode(!known ? "automode" : checked ? "automode on" : "automode off");
+    });
+    connect(replyTimer, &QTimer::timeout, quickSettings, [=]
+    {
+        if (reply->label == autoModeReply)
+            resetAutoMode();
+        reply->label->setText(tr("等待设备回执超时"));
+        reply->label = nullptr;
+        setQuickButtons(consoleUart->isOpen());
+    });
+    connect(consoleUart, &SerialPanel::dataReceived, quickSettings, [=](const QByteArray &bytes)
+    {
+        auto &buffer = reply->buffer;
+        const auto previousSize = buffer.size();
+        buffer.append(bytes);
+        qsizetype start = 0;
+        for (qsizetype i = previousSize; i < buffer.size(); ++i)
+        {
+            if (buffer[i] != '\r' && buffer[i] != '\n')
+                continue;
+            const auto line = buffer.mid(start, i - start).trimmed();
+            start = i + 1;
+            if (line == "automode=on" || line == "automode=off")
+            {
+                const bool on = line == "automode=on";
+                autoMode->setProperty("stateKnown", true);
+                autoMode->setChecked(on);
+                autoMode->setText(on ? tr("已开启") : tr("已关闭"));
+            }
+            if (!reply->label)
+                continue;
+            const bool rejected = line == "unknown command" || line == "invalid arguments" ||
+                                  line == "reply too long" || line == "actuator busy" ||
+                                  line.startsWith("automode active,");
+            if (!rejected && !line.startsWith(reply->prefix))
+                continue;
+            reply->label->setText((rejected ? tr("设备拒绝 · %1") : tr("设备已接受 · %1"))
+                                      .arg(QString::fromUtf8(line.left(256))));
+            reply->label = nullptr;
+            replyTimer->stop();
+            setQuickButtons(consoleUart->isOpen());
+        }
+        buffer.remove(0, start);
+        if (buffer.size() > 4096)
+            buffer.clear();
+    });
     m_logPanel = new LogPanel(commandPage);
     LogPanel::setInstance(m_logPanel);
     connect(quickLogToggle, &QPushButton::toggled, m_logPanel, [this, quickLogToggle](bool visible)
@@ -497,7 +472,7 @@ MainWindow::MainWindow(QWidget *parent)
         quickLogToggle->setText(visible ? tr("隐藏日志") : tr("显示日志"));
         m_logPanel->setVisible(visible);
     });
-    commandLayout->addWidget(editors);
+    commandLayout->addWidget(m_commandBar);
     commandLayout->addWidget(getShellCommands, 0, Qt::AlignRight);
     commandLayout->addWidget(quickSettings, 1);
     quickSettings->hide();
@@ -505,6 +480,19 @@ MainWindow::MainWindow(QWidget *parent)
     consolePages->addWidget(commandPage);
     auto *terminal = new UartTerminal(consolePages);
     consolePages->addWidget(terminal);
+    auto *canopen = new CanopenConsole(canBus, m_wavePanel, consolePages);
+    consolePages->addWidget(canopen);
+    connect(canopen, &CanopenConsole::connectionChanged, tabs, [tabs, canopenTab](bool connected)
+    {
+        tabs->setTabText(canopenTab, connected ? tr("CANopen · 在线") : tr("CANopen"));
+    });
+    connect(canopen, &CanopenConsole::connectionChanged, m_statusPanel, [this](bool connected)
+    {
+        m_statusPanel->setConnected(connected);
+        m_statusPanel->setReplayMode(m_wavePanel->isPlayback());
+    });
+    connect(canopen, &CanopenConsole::sampleReceived, m_statusPanel, &StatusPanel::updateTelemetry);
+    connect(canopen, &CanopenConsole::sampleSourcesReset, m_statusPanel, &StatusPanel::reset);
     connect(tabs, &QTabBar::currentChanged, consolePages, [=](int tab)
     {
         if (tab == terminalTab)
@@ -512,18 +500,19 @@ MainWindow::MainWindow(QWidget *parent)
             consolePages->setCurrentWidget(terminal);
             terminal->focusTerminal();
         }
+        else if (tab == canopenTab)
+            consolePages->setCurrentWidget(canopen);
         else
         {
             const bool quick = tab == quickTab;
-            if (!quick)
-                editors->setCurrentIndex(tab == canTab ? 1 : 0);
-            editors->setVisible(!quick);
+            m_commandBar->setVisible(!quick);
             quickSettings->setVisible(quick);
             m_logPanel->setVisible(!quick || quickLogToggle->isChecked());
             consolePages->setCurrentWidget(commandPage);
+            if (quick && autoMode->isEnabled() && !autoMode->property("stateKnown").toBool())
+                requestAutoMode("automode");
         }
     });
-    tabs->setCurrentIndex(consoleCan ? canTab : uartTab);
 
     connect(consoleUart, &SerialPanel::dataReceived, terminal, &UartTerminal::receive);
     connect(consoleUart, &SerialPanel::connectionChanged, terminal, &UartTerminal::setConnected);
@@ -553,7 +542,13 @@ MainWindow::MainWindow(QWidget *parent)
     file->addSeparator();
     file->addAction(tr("退出"), this, &QWidget::close);
     auto *view = menuBar()->addMenu(tr("视图"));
-    view->addAction(configureCanIds);
+    auto *canopenDiagnostics = view->addAction(tr("CANopen 诊断…"), this, [this, tabs, canopenTab]
+    {
+        m_logDock->show();
+        m_logDock->raise();
+        tabs->setCurrentIndex(canopenTab);
+    });
+    canopenDiagnostics->setObjectName("canopenDiagnosticsAction");
     // 入口属于主窗口，控制台关闭后菜单、工具栏和快捷键仍可使用。
     m_consoleAction = new QAction(tr("控制台"), this);
     m_consoleAction->setObjectName("showConsoleAction");
@@ -581,14 +576,13 @@ MainWindow::MainWindow(QWidget *parent)
     m_viewToolbar->addAction(m_consoleAction);
     m_viewToolbar->addAction(reset);
     auto *searchLog = view->addAction(tr("搜索日志"), this,
-                                      [this, tabs, terminalTab, editors, uartTab, canTab, quickSettings,
+                                      [this, tabs, terminalTab, uartTab, canopenTab, quickSettings,
                                        quickTab, quickLogToggle]
                                       {
                                           m_logDock->show();
                                           m_logDock->raise();
-                                          if (tabs->currentIndex() == terminalTab)
-                                              tabs->setCurrentIndex(!quickSettings->isHidden()
-                                                  ? quickTab : editors->currentIndex() == 0 ? uartTab : canTab);
+                                          if (tabs->currentIndex() == terminalTab || tabs->currentIndex() == canopenTab)
+                                              tabs->setCurrentIndex(quickSettings->isHidden() ? uartTab : quickTab);
                                           if (tabs->currentIndex() == quickTab)
                                               quickLogToggle->setChecked(true);
                                           auto *search =
@@ -604,7 +598,9 @@ MainWindow::MainWindow(QWidget *parent)
         [this]
         {
             QDialog dialog(this);
-            dialog.setWindowTitle(tr("操作说明与快捷键"));
+            const auto version = QCoreApplication::applicationVersion();
+            dialog.setWindowTitle(version.isEmpty() ? tr("操作说明与快捷键")
+                                                   : tr("操作说明与快捷键 · v%1").arg(version));
             dialog.resize(600, 500);
             auto *layout = new QVBoxLayout(&dialog);
             auto *text = new QTextBrowser(&dialog);
@@ -612,17 +608,12 @@ MainWindow::MainWindow(QWidget *parent)
                 tr("<h3>控制台与调试</h3>"
                    "<p><b>Ctrl+L</b> 显示/隐藏控制台；<b>Ctrl+F</b> 搜索日志；<b>F1</b> "
                    "打开本说明。</p>"
-                   "<p>在控制台配置里可分别连接 UART 和 CAN，两者可同时在线。"
-                   "控制台的连接独立于传感数据接收。"
-                   "CAN 发送 ID 按目标设备填写十六进制 000～7FF，默认 650。"
-                   "首字节是命令号，后面是 0～7 字节 HEX 参数。"
-                   "日志中的已排队表示系统接受了发送请求。</p>"
-                   "<p>控制台 CAN 回复 ID 使用 11 位标准帧，以十六进制填写 000～7FF。"
-                   "可以用逗号或空格填写多项，留空接收所有标准数据帧。</p>"
+                   "<p>在顶部 CAN 配置连接接口。右侧 CANopen 页签可查看节点心跳、读取 SDO 对象，"
+                   "以及按编号或扫描全部 TPDO 读取映射和查看实时值。</p>"
                    "<p>串口发送区支持 UTF-8 文本和 HEX。HEX 示例：<code>AA 55 01</code>，不加 "
                    "0x，也不追加换行。"
                    "收藏和历史只填入编辑框，仍需回车或点击发送。未连接时也可编辑和收藏。</p>"
-                   "<p>右侧控制台把 UART、UART 终端和 CAN 放在同一排页签。"
+                   "<p>右侧控制台提供 UART、UART 终端、CANopen 和快速设置。"
                    "连接控制台 UART 后可打开 UART 终端，点击终端直接输入。"
                    "回车和退格的发送格式可选。Ctrl+C 会中断下位机 Shell，"
                    "Ctrl+Shift+C 复制，Ctrl+Shift+V 粘贴。</p>"
@@ -631,12 +622,12 @@ MainWindow::MainWindow(QWidget *parent)
                    "<p>接收显示可选文本、原始 HEX 或关闭。HEX 显示有速率限制，超过时提示省略字节；"
                    "波形解析和会话记录仍完整进行。</p>"
                    "<h3>波形与会话</h3>"
-                   "<p>Linux 默认使用 CAN。配置并启用系统的 SocketCAN 接口后，填写接口名及标准帧 ID"
-                   "（默认 0x123），再连接。每帧 8 字节，含杂率在前、破碎率在后，均为小端 float32 原始比例。</p>"
+                   "<p>在 CANopen 的 TPDO 页读取映射，给波形通道绑定字段，"
+                   "顶部状态会使用同一套绑定。点击「开始记录」即可绘图并保存为 .swave 会话。"
+                   "设备以比例上报时可用倍率 100 换算百分数。</p>"
                    "<p>串口列表每 1.5 秒自动刷新。可勾选异常断开后自动重连；手动断开不会重连，"
                    "等待时点击取消重连可停止。优先匹配唯一序列号，无序列号仅尝试原端口。</p>"
-                   "<p>新增推杆行程图（0～100%）及行程/状态卡片，支持伸出、缩回、停止、端点和故障状态。"
-                   "旧数据没有推杆反馈时显示暂无数据；上报格式请查看 README。</p>"
+
                    "<p>通道与坐标可设置五条曲线显示、颜色和三幅图的固定 Y 轴范围；只影响显示。"
                    "添加备注记录当前时间；事件列表可双击跳转。开始/停止、连接/断开和发送命令自动记录。</p>"
                    "<p>事件保存在同名 .swave.events.jsonl 文件中，移动会话时请把两个文件一起带走；"
@@ -648,11 +639,10 @@ MainWindow::MainWindow(QWidget *parent)
                    "第三次单击重新选择 A。测量详情显示五路 A/B、差值及区间全部原始数据的统计；"
                    "导出 A/B 仅导出闭区间内已记录数据，保留原时间。缺失反馈显示 --，不插值。</p>"
                    "<p>测量期间采集与保存继续，关闭 A/B 测量恢复拖动；恢复跟随、新建或打开会话会清除测量。</p>"
-                   "<p>连接传感设备后自动开始记录。停止记录后仍可实时监测；新建会话保留旧文件并重置统计。"
-                   "断开传感连接后可打开 .swave 历史会话回看。文件菜单可更换目录、另存和导出。</p>"
+                   "<p>可打开 .swave 历史会话回看。文件菜单可更换目录、另存和导出。</p>"
                    "<p>采集会话中的清理历史会话按钮会先显示数量、大小和文件明细，默认取消。"
                    "确认后永久删除记录目录里的历史会话及配套事件，当前会话和后台使用中的会话会保留。</p>"
-                   "<p>横轴是主机接收时间，不是设备采样时刻；原串口帧继续支持，推杆使用可选扩展帧，均未增加 CRC。</p>"));
+                   "<p>波形横轴使用主机接收时间。</p>"));
             layout->addWidget(text);
             auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
             connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
@@ -683,12 +673,6 @@ MainWindow::MainWindow(QWidget *parent)
             });
     connect(m_recordingPanel, &RecordingPanel::exportRequested, m_wavePanel,
             &WavePanel::exportDataDialog);
-    connect(sensorCan, &CanPanel::frameReceived, this,
-            [this, sensorCan](quint32 id, const QByteArray &payload)
-            {
-                if (const auto index = sensorCan->sensorFrameIndex(id))
-                    m_parser->feedCan(payload, ProtocolParser::CanTelemetry(*index));
-            });
     connect(consoleUart, &SerialPanel::dataReceived, this,
             [this](const QByteArray &data)
             {
@@ -696,18 +680,6 @@ MainWindow::MainWindow(QWidget *parent)
                     queueRawReceive(data);
                 else if (m_logPanel->receiveMode() == LogPanel::ReceiveMode::Text)
                     appendDeviceText(data);
-            });
-    if (consoleCan)
-        connect(consoleCan, &CanPanel::frameReceived, this, &MainWindow::queueCanReceive);
-    m_parser->setFrameHandler(
-        [this](const ProtocolFrame &f)
-        { m_wavePanel->addSample(f); });
-    m_parser->setStatusHandler([this](const MachineStatus &s) { m_statusPanel->updateStatus(s); });
-    connect(m_wavePanel, &WavePanel::sessionStarted, this,
-            [this]
-            {
-                m_parser->resetSession(m_wavePanel->sessionClock());
-                m_statusPanel->reset();
             });
     connect(m_wavePanel, &WavePanel::sessionChanged, this,
             [this]
@@ -735,32 +707,16 @@ MainWindow::MainWindow(QWidget *parent)
                                          " → 会话另存为”将内存中的数据一并保存到其他磁盘。"));
                     });
             });
-    const auto onSensorConnectionChanged =
-        [this, open](bool connected)
-        {
-            m_sensorConnected = connected;
-            m_statusPanel->setConnected(connected);
-            m_wavePanel->setConnected(connected);
-            open->setEnabled(!connected);
-            m_parser->resetStream();
-            if (connected)
-            {
-                const auto message = tr("传感 CAN 已连接");
-                LogPanel::info(message);
-                if (!m_wavePanel->isRecording())
-                    m_wavePanel->startRecording();
-                m_wavePanel->addSessionEvent("connect", message);
-            }
-            else
-            {
-                const auto message = tr("传感 CAN 已断开");
-                LogPanel::info(message);
-                m_wavePanel->addSessionEvent("disconnect", message);
-                if (m_wavePanel->stopRecording() && m_recordingPanel->autoExport())
-                    autoExportRecording();
-            }
-        };
-    connect(sensorCan, &CanPanel::connectionChanged, this, onSensorConnectionChanged);
+    connect(canBus, &CanPanel::connectionChanged, this, [this](bool connected)
+    {
+        const auto message = connected ? tr("CANopen 接口已连接") : tr("CANopen 接口已断开");
+        LogPanel::info(message);
+        if (!m_wavePanel->isRecording())
+            return;
+        m_wavePanel->addSessionEvent(connected ? "connect" : "disconnect", message);
+        if (!connected && m_wavePanel->stopRecording() && m_recordingPanel->autoExport())
+            autoExportRecording();
+    });
     connect(consoleUart, &SerialPanel::connectionChanged, this, [this](bool connected)
     {
         if (!connected)
@@ -771,13 +727,6 @@ MainWindow::MainWindow(QWidget *parent)
         }
         LogPanel::info(connected ? tr("控制台 UART 已连接") : tr("控制台 UART 已断开"));
     });
-    if (consoleCan)
-        connect(consoleCan, &CanPanel::connectionChanged, this, [this](bool connected)
-        {
-            if (!connected)
-                flushRawReceive();
-            LogPanel::info(connected ? tr("控制台 CAN 已连接") : tr("控制台 CAN 已断开"));
-        });
     connect(m_commandBar, &CommandBar::commandSubmitted, this,
             [this, queueConsoleUart](const QByteArray &payload)
             {
@@ -804,7 +753,7 @@ MainWindow::MainWindow(QWidget *parent)
         if (auto *splitter = m_wavePanel->findChild<QSplitter *>("waveSplitter"))
             splitter->restoreState(settings.value("window/waveSplitter").toByteArray());
     m_consoleAction->setChecked(!m_logDock->isHidden());
-    statusBar()->showMessage(tr("就绪 · 连接传感设备后自动开始记录 · 文件菜单可打开历史会话"));
+    statusBar()->showMessage(tr("就绪 · CANopen 控制台可查看 TPDO · 文件菜单可打开历史会话"));
 }
 MainWindow::~MainWindow() = default;
 
@@ -893,22 +842,6 @@ void MainWindow::queueRawReceive(const QByteArray &bytes)
         m_rawReceiveTimer->start();
 }
 
-void MainWindow::queueCanReceive(quint32 id, const QByteArray &payload)
-{
-    if (m_logPanel->receiveMode() == LogPanel::ReceiveMode::Disabled)
-        return;
-    if (m_canReceiveBatch.size() < 64)
-    {
-        m_canReceiveBatch.append(tr("[CAN] %1 [%2] %3")
-                                     .arg(formatStandardCanId(id)).arg(payload.size())
-                                     .arg(QString::fromLatin1(payload.toHex(' ').toUpper())).trimmed());
-    }
-    else
-        ++m_canReceiveOmitted;
-    if (!m_rawReceiveTimer->isActive())
-        m_rawReceiveTimer->start();
-}
-
 void MainWindow::flushRawReceive()
 {
     if (m_logPanel->receiveMode() == LogPanel::ReceiveMode::Hex)
@@ -922,26 +855,19 @@ void MainWindow::flushRawReceive()
                                    .arg(m_rawReceiveOmitted),
                                LogPanel::Level::Warning);
     }
-    for (const auto &message : std::as_const(m_canReceiveBatch))
-        LogPanel::received(message);
-    if (m_canReceiveOmitted)
-        LogPanel::received(tr("CAN 日志限速：本批另有 %1 帧未展示。").arg(m_canReceiveOmitted),
-                           LogPanel::Level::Warning);
     clearReceiveBatch();
 }
 
 void MainWindow::clearReceiveBatch()
 {
     m_rawReceiveTimer->stop();
-    m_canReceiveBatch.clear();
-    m_canReceiveOmitted = 0;
     m_rawReceiveBuffer.clear();
     m_rawReceiveOmitted = 0;
 }
 
 void MainWindow::logConsoleTransmission(const QString &message)
 {
-    if (m_sensorConnected)
+    if (m_wavePanel->isRecording())
         m_wavePanel->addSessionEvent("command", message);
     LogPanel::transmitted(message);
 }

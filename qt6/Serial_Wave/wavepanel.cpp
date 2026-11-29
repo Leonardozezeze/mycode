@@ -888,7 +888,7 @@ void WavePanel::updateControls()
                       : m_recording  ? tr("记录中 · 每秒自动保存")
                                      : tr("记录已停止");
     m_sessionInfo->setText(path.isEmpty()
-                               ? tr("连接传感设备后自动记录；或点击“开始记录”")
+                               ? tr("可打开历史会话，或点击“开始记录”")
                                : mode + QStringLiteral(" · ") + QFileInfo(path).fileName());
     m_sessionInfo->setToolTip(path);
 }
@@ -1257,6 +1257,7 @@ QString eventTypeName(const QString &type)
     if (type == "connect") return QObject::tr("连接");
     if (type == "disconnect") return QObject::tr("断开");
     if (type == "command") return QObject::tr("发送命令");
+    if (type == "control_mode") return QObject::tr("控制模式");
     if (type == "note") return QObject::tr("备注");
     return type;
 }

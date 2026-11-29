@@ -2,7 +2,7 @@ use super::commands::{self, CommandError, Reply};
 use super::config::{UART_HISTORY_CAPACITY, UART_MAX_LINE_BYTES, UART_PROMPT};
 use super::shell_info;
 use crate::drivers::uart::{TxMessage, UartLink};
-use crate::runtime::config::UART_TX_MESSAGE_BYTES;
+use crate::runtime::config::uart::UART_TX_MESSAGE_BYTES;
 
 type InputLine = heapless::Vec<u8, UART_MAX_LINE_BYTES>;
 const CLEAR_LINE: &[u8] = b"\r\x1b[2K";
@@ -101,7 +101,6 @@ impl Shell {
         let reply = commands::execute(text);
         let text = match &reply {
             Reply::Text(text) => text.as_str(),
-            Reply::Can(_) | Reply::CanShellInfoPage(_) => return,
             Reply::ShellInfo => return self.show_shell_info().await,
             Reply::Error(CommandError::UnknownCommand) => "unknown command",
             Reply::Error(CommandError::InvalidArguments) => "invalid arguments",

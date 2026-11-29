@@ -1,7 +1,10 @@
 //! 板级支持：时钟、引脚、DMA 和中断绑定集中在这里。
 //! TIM2 由 embassy-time 独占；TIM1/TIM3/TIM4 留给电机和编码器。
 
-use super::config::{CAN1_BITRATE, UART1_BAUD_RATE, UART1_RX_DMA_BUFFER_BYTES};
+use super::config::{
+    can::CAN1_BITRATE,
+    uart::{UART1_BAUD_RATE, UART1_RX_DMA_BUFFER_BYTES},
+};
 use crate::drivers::uart::{UartLink, init_uart};
 use embassy_executor::Spawner;
 use embassy_stm32::{

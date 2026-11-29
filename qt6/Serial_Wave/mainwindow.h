@@ -2,12 +2,10 @@
 #define MAINWINDOW_H
 #include <QMainWindow>
 #include <QStringList>
-#include <memory>
 class CommandBar;
 class WavePanel;
 class RecordingPanel;
 class StatusPanel;
-class ProtocolParser;
 class QDockWidget;
 class QCloseEvent;
 class QAction;
@@ -35,7 +33,6 @@ private:
     void appendDeviceText(const QByteArray &bytes);
     void flushDeviceText();
     void queueRawReceive(const QByteArray &bytes);
-    void queueCanReceive(quint32 id, const QByteArray &payload);
     void flushRawReceive();
     void clearReceiveBatch();
     void logConsoleTransmission(const QString &message);
@@ -51,11 +48,7 @@ private:
     QTimer *m_textReceiveTimer = nullptr;
     QByteArray m_rawReceiveBuffer;
     quint64 m_rawReceiveOmitted = 0;
-    QStringList m_canReceiveBatch;
-    quint64 m_canReceiveOmitted = 0;
-    bool m_sensorConnected = false;
     bool m_applyDefaultConsoleWidth = true;
     QByteArray m_rxText;
-    std::unique_ptr<ProtocolParser> m_parser;
 };
 #endif

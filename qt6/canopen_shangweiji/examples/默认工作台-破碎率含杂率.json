@@ -1,0 +1,294 @@
+{
+    "cards": [
+        {
+            "aggregate": "latest",
+            "id": "card-crush",
+            "showUnit": true,
+            "signalId": "sig-crush",
+            "title": "",
+            "useValueMap": false
+        },
+        {
+            "aggregate": "average",
+            "id": "card-crush-avg",
+            "showUnit": true,
+            "signalId": "sig-crush",
+            "title": "平均破碎率",
+            "useValueMap": false
+        },
+        {
+            "aggregate": "latest",
+            "id": "card-impurity",
+            "showUnit": true,
+            "signalId": "sig-impurity",
+            "title": "",
+            "useValueMap": false
+        },
+        {
+            "aggregate": "average",
+            "id": "card-impurity-avg",
+            "showUnit": true,
+            "signalId": "sig-impurity",
+            "title": "平均含杂率",
+            "useValueMap": false
+        },
+        {
+            "aggregate": "latest",
+            "id": "card-rpm",
+            "showUnit": true,
+            "signalId": "sig-rpm",
+            "title": "",
+            "useValueMap": false
+        },
+        {
+            "aggregate": "latest",
+            "id": "card-target-rpm",
+            "showUnit": true,
+            "signalId": "sig-target-rpm",
+            "title": "",
+            "useValueMap": false
+        },
+        {
+            "aggregate": "latest",
+            "id": "card-stroke",
+            "showUnit": true,
+            "signalId": "sig-stroke",
+            "title": "",
+            "useValueMap": false
+        },
+        {
+            "aggregate": "latest",
+            "id": "card-state",
+            "showUnit": false,
+            "signalId": "sig-actuator-state",
+            "title": "",
+            "useValueMap": true
+        }
+    ],
+    "charts": [
+        {
+            "autoY": false,
+            "id": "chart-quality",
+            "signalIds": [
+                "sig-crush",
+                "sig-impurity"
+            ],
+            "title": "品质",
+            "visible": true,
+            "weight": 1,
+            "yMax": 20,
+            "yMin": 0
+        },
+        {
+            "autoY": false,
+            "id": "chart-speed",
+            "signalIds": [
+                "sig-rpm",
+                "sig-target-rpm"
+            ],
+            "title": "转速",
+            "visible": true,
+            "weight": 1,
+            "yMax": 3000,
+            "yMin": 0
+        },
+        {
+            "autoY": false,
+            "id": "chart-stroke",
+            "signalIds": [
+                "sig-stroke"
+            ],
+            "title": "推杆",
+            "visible": true,
+            "weight": 1,
+            "yMax": 100,
+            "yMin": 0
+        }
+    ],
+    "commands": [
+        {
+            "confirmText": "该命令会改变设备运行状态，确认继续？",
+            "id": "cmd-1",
+            "kind": "nmt",
+            "label": "启动节点",
+            "nmtCommand": 1,
+            "node": "0x00",
+            "requireConfirm": true
+        },
+        {
+            "confirmText": "该命令会改变设备运行状态，确认继续？",
+            "id": "cmd-2",
+            "kind": "nmt",
+            "label": "停止节点",
+            "nmtCommand": 2,
+            "node": "0x00",
+            "requireConfirm": true
+        },
+        {
+            "confirmText": "该命令会改变设备运行状态，确认继续？",
+            "id": "cmd-3",
+            "kind": "nmt",
+            "label": "进入预操作",
+            "nmtCommand": 128,
+            "node": "0x00",
+            "requireConfirm": true
+        },
+        {
+            "confirmText": "该命令会改变设备运行状态，确认继续？",
+            "id": "cmd-4",
+            "kind": "nmt",
+            "label": "复位节点",
+            "nmtCommand": 129,
+            "node": "0x00",
+            "requireConfirm": true
+        },
+        {
+            "confirmText": "该命令会改变设备运行状态，确认继续？",
+            "id": "cmd-5",
+            "kind": "nmt",
+            "label": "复位通信",
+            "nmtCommand": 130,
+            "node": "0x00",
+            "requireConfirm": true
+        },
+        {
+            "id": "cmd-6",
+            "index": "0x1000",
+            "kind": "sdoRead",
+            "label": "读设备类型 0x1000",
+            "node": "0x00",
+            "subindex": 0
+        },
+        {
+            "id": "cmd-7",
+            "kind": "syncOnce",
+            "label": "发送单次 SYNC",
+            "node": "0x00"
+        },
+        {
+            "id": "cmd-8",
+            "kind": "syncStart",
+            "label": "启动周期 SYNC",
+            "node": "0x00",
+            "syncOverflow": 0,
+            "syncPeriodMs": 100
+        },
+        {
+            "id": "cmd-9",
+            "kind": "syncStop",
+            "label": "停止周期 SYNC",
+            "node": "0x00"
+        }
+    ],
+    "format": 1,
+    "name": "破碎率 / 含杂率联调",
+    "signals": [
+        {
+            "bias": 0,
+            "decimals": 2,
+            "id": "sig-crush",
+            "key": "crush_rate",
+            "name": "破碎率",
+            "recorded": true,
+            "scale": 100,
+            "source": "legacySerial",
+            "unit": "%",
+            "visible": true
+        },
+        {
+            "bias": 0,
+            "decimals": 2,
+            "id": "sig-impurity",
+            "key": "impurity_rate",
+            "name": "含杂率",
+            "recorded": true,
+            "scale": 100,
+            "source": "legacySerial",
+            "unit": "%",
+            "visible": true
+        },
+        {
+            "bias": 0,
+            "decimals": 0,
+            "id": "sig-rpm",
+            "key": "motor_speed",
+            "name": "实际转速",
+            "recorded": true,
+            "scale": 1,
+            "source": "legacySerial",
+            "unit": "rpm",
+            "visible": true
+        },
+        {
+            "bias": 0,
+            "decimals": 0,
+            "id": "sig-target-rpm",
+            "key": "target_speed",
+            "name": "目标转速",
+            "recorded": true,
+            "scale": 1,
+            "source": "legacySerial",
+            "unit": "rpm",
+            "visible": true
+        },
+        {
+            "bias": 0,
+            "decimals": 1,
+            "id": "sig-stroke",
+            "key": "actuator_position_pct",
+            "name": "推杆行程",
+            "recorded": true,
+            "scale": 1,
+            "source": "legacySerial",
+            "unit": "%",
+            "visible": true
+        },
+        {
+            "bias": 0,
+            "decimals": 0,
+            "id": "sig-actuator-state",
+            "key": "actuator_state",
+            "name": "推杆状态",
+            "recorded": true,
+            "scale": 1,
+            "source": "legacySerial",
+            "valueMap": [
+                {
+                    "text": "未知",
+                    "value": 0
+                },
+                {
+                    "color": "#8B8D98",
+                    "text": "已停止",
+                    "value": 1
+                },
+                {
+                    "color": "#3E63DD",
+                    "text": "伸出中",
+                    "value": 2
+                },
+                {
+                    "color": "#00A2C7",
+                    "text": "缩回中",
+                    "value": 3
+                },
+                {
+                    "color": "#46A758",
+                    "text": "完全缩回",
+                    "value": 4
+                },
+                {
+                    "color": "#46A758",
+                    "text": "完全伸出",
+                    "value": 5
+                },
+                {
+                    "color": "#E5484D",
+                    "text": "故障",
+                    "value": 6
+                }
+            ],
+            "visible": false
+        }
+    ]
+}

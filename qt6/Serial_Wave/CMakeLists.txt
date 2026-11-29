@@ -1,9 +1,21 @@
 cmake_minimum_required(VERSION 3.19)
-project(TelemetryWave VERSION 0.2.0 LANGUAGES CXX)
+project(TelemetryWave VERSION 0.3.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 find_package(Qt6 6.5 REQUIRED COMPONENTS Core Widgets PrintSupport SerialPort SerialBus Concurrent)
 qt_standard_project_setup()
+
+set(CANOPENNODE_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/CANopenNode")
+add_library(canopennode STATIC
+    "${CANOPENNODE_SOURCE_DIR}/301/CO_Emergency.c"
+    "${CANOPENNODE_SOURCE_DIR}/301/CO_HBconsumer.c"
+    "${CANOPENNODE_SOURCE_DIR}/301/CO_ODinterface.c"
+    "${CANOPENNODE_SOURCE_DIR}/301/CO_SDOclient.c"
+    "${CANOPENNODE_SOURCE_DIR}/301/CO_fifo.c")
+set_target_properties(canopennode PROPERTIES AUTOMOC OFF AUTOUIC OFF)
+target_compile_features(canopennode PRIVATE c_std_99)
+target_include_directories(canopennode PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/canopen" "${CANOPENNODE_SOURCE_DIR}")
 
 add_library(serial_wave_backend STATIC
     protocolparser.h protocolparser.cpp machinestatus.h telemetry.h
@@ -19,6 +31,15 @@ add_library(serial_wave_ui STATIC
     qcustomplot.h qcustomplot.cpp
     serialpanel.h serialpanel.cpp
     canpanel.h canpanel.cpp canframe.h
+    canopen/canopenclient.h canopen/canopenclient.cpp canopen/canopenpdo.cpp
+    canopen/canopenpdoeditor.cpp
+    canopen/canopenobjectdictionary.h canopen/canopenobjectdictionary.cpp
+    canopen/canopensdopanel.h canopen/canopensdopanel.cpp
+    canopen/canopenrpdopanel.h canopen/canopenrpdopanel.cpp
+    canopen/canopenpdoeditorpanel.h canopen/canopenpdoeditorpanel.cpp
+    canopen/canopentpdotypes.h canopen/canopentpdotypes.cpp
+    canopen/canopenwavebinding.h canopen/canopenwavebinding.cpp
+    canopen/canopenconsole.h canopen/canopenconsole.cpp
     logpanel.h logpanel.cpp
     uartterminal.h uartterminal.cpp
     shellcommanddialog.h shellcommanddialog.cpp
@@ -26,8 +47,13 @@ add_library(serial_wave_ui STATIC
     statuspanel.h statuspanel.cpp
     recordingpanel.h recordingpanel.cpp)
 target_link_libraries(serial_wave_ui PUBLIC serial_wave_backend Qt::Widgets Qt::PrintSupport Qt::SerialPort Qt::SerialBus Qt::Concurrent)
+target_link_libraries(serial_wave_ui PRIVATE canopennode)
 qt_add_executable(TelemetryWave WIN32 MACOSX_BUNDLE main.cpp)
 target_link_libraries(TelemetryWave PRIVATE serial_wave_ui)
+target_compile_definitions(TelemetryWave PRIVATE TELEMETRY_WAVE_VERSION="${PROJECT_VERSION}")
+set_target_properties(TelemetryWave PROPERTIES
+    MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
+    MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}")
 
 if(APPLE)
     # Qt's peakcan plugin loads the bare name "PCBUSB" via dlopen().

@@ -16,7 +16,6 @@ public:
 
     CanPanel *canPanel() const;
     SerialPanel *consoleSerialPanel() const;
-    CanPanel *consoleCanPanel() const;
     // 解析层拿到数据后调用 updateStatus()
     StatusPanel *statusPanel() const;
     // 主窗口把 WavePanel 注入进来，并接上导出按钮
@@ -24,11 +23,9 @@ public:
 
 private:
     QWidget* createConfigWidget();
-    QWidget* createSensorConfig();
 
     CanPanel       *m_canPanel       = nullptr;
     SerialPanel    *m_consoleSerialPanel = nullptr;
-    CanPanel       *m_consoleCanPanel = nullptr;
     StatusPanel    *m_statusPanel    = nullptr;
     RecordingPanel *m_recordingPanel = nullptr;
 };

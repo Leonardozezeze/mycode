@@ -1,7 +1,11 @@
+use super::automatic_commands::AUTOMODE_ACTIVE;
 use super::{Command, CommandError, Reply, Request};
 use crate::{
     drivers::liner_actuator::MotionError,
-    runtime::tasks::actuator_task::{self, ActuatorCommand, Outcome},
+    runtime::tasks::{
+        actuator_task::{self, ActuatorCommand, Outcome},
+        automatic,
+    },
 };
 
 pub(super) const ACTUATOR: Command = Command {
@@ -24,6 +28,7 @@ fn cmd_actuator(request: Request<'_>) -> Reply {
     let command = match (action, value) {
         (None | Some("status"), None) => return status_reply(),
         (Some("stop"), None) => {
+            automatic::disarm_for_stop();
             actuator_task::request_stop();
             return Reply::text("actuator stop requested");
         }
@@ -40,6 +45,9 @@ fn cmd_actuator(request: Request<'_>) -> Reply {
     let Some(command) = command else {
         return Reply::Error(CommandError::InvalidArguments);
     };
+    if automatic::is_enabled() {
+        return Reply::Error(CommandError::Unavailable(AUTOMODE_ACTIVE));
+    }
     if actuator_task::submit(command) {
         Reply::text("actuator command accepted")
     } else {

@@ -1,6 +1,6 @@
 //! 串口收发任务：使用串口初始化时绑定的消息队列。
 use crate::drivers::uart::{RxChunk, RxEvent, UartLink};
-use crate::runtime::config;
+use crate::runtime::config::uart as config;
 use embassy_executor::Spawner;
 use embassy_stm32::{
     mode::Async,

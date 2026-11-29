@@ -1,5 +1,6 @@
+use super::automatic_commands::AUTOMODE_ACTIVE;
 use super::{Command, CommandError, Reply, Request};
-use crate::runtime::tasks::speed_control;
+use crate::runtime::tasks::{automatic, speed_control};
 
 pub(super) const SPEED: Command = Command {
     name: "speed",
@@ -45,6 +46,11 @@ fn cmd_speed(request: Request<'_>) -> Reply {
         let Ok(target_rpm) = args.parse::<f32>() else {
             return Reply::Error(CommandError::InvalidArguments);
         };
+        if target_rpm == 0.0 {
+            automatic::disarm_for_stop();
+        } else if automatic::is_enabled() {
+            return Reply::Error(CommandError::Unavailable(AUTOMODE_ACTIVE));
+        }
         if !speed_control::set_target_rpm(target_rpm) {
             return Reply::Error(CommandError::InvalidArguments);
         }
@@ -64,6 +70,11 @@ fn cmd_pwm(request: Request<'_>) -> Reply {
     let Ok(pwm) = args.trim().parse::<i32>() else {
         return Reply::Error(CommandError::InvalidArguments);
     };
+    if pwm == 0 {
+        automatic::disarm_for_stop();
+    } else if automatic::is_enabled() {
+        return Reply::Error(CommandError::Unavailable(AUTOMODE_ACTIVE));
+    }
     if !speed_control::set_manual_pwm(pwm) {
         return Reply::Error(CommandError::InvalidArguments);
     }
@@ -78,7 +89,10 @@ fn cmd_pid(request: Request<'_>) -> Reply {
     match args.trim() {
         "" => {}
         "on" => speed_control::set_pid_enabled(true),
-        "off" => speed_control::set_pid_enabled(false),
+        "off" => {
+            automatic::disarm_for_stop();
+            speed_control::set_pid_enabled(false);
+        }
         "gains" => return pid_gains_reply(),
         "defaults" => {
             speed_control::set_pid_gains(None);
@@ -137,6 +151,7 @@ fn cmd_stop(request: Request<'_>) -> Reply {
     if !matches!(request, Request::Uart("")) {
         return Reply::Error(CommandError::InvalidArguments);
     }
+    automatic::disarm_for_stop();
     speed_control::stop();
     Reply::text("stop requested")
 }

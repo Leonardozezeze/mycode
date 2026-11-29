@@ -1,7 +1,5 @@
-use super::config::CAN_REPLY_ID;
-use crate::runtime::config::UART_TX_MESSAGE_BYTES;
+use crate::runtime::config::uart::UART_TX_MESSAGE_BYTES;
 use core::fmt::{self, Write};
-use embassy_stm32::can::Frame;
 
 mod can_commands;
 mod system;
@@ -25,21 +23,12 @@ struct Command {
     name: &'static str,
     // 帮助文本使用单行，供 <命令> help 和 shell-info 共用。
     help: &'static str,
-    /// 设为 None 时只通过 UART 调用。
-    can_opcode: Option<u8>,
-    run: fn(Request<'_>) -> Reply,
-}
-
-enum Request<'a> {
-    Uart(&'a str),
-    Can { opcode: u8, args: &'a [u8] },
+    run: fn(&str) -> Reply,
 }
 
 pub(super) enum Reply {
     Text(heapless::String<REPLY_TEXT_BYTES>),
-    Can(Frame),
     ShellInfo,
-    CanShellInfoPage(u16),
     Error(CommandError),
 }
 
@@ -62,27 +51,10 @@ impl Reply {
             Err(_) => Self::Error(CommandError::ReplyTooLong),
         }
     }
-
-    fn can(opcode: u8, data: &[u8]) -> Self {
-        match encode_can_reply(opcode, 0x00, data) {
-            Some(frame) => Self::Can(frame),
-            None => Self::Error(CommandError::ReplyTooLong),
-        }
-    }
 }
 
-pub(super) fn encode_can_reply(opcode: u8, status: u8, data: &[u8]) -> Option<Frame> {
-    let mut payload = [0u8; 8];
-    payload[0] = opcode;
-    payload[1] = status;
-    payload[2..].get_mut(..data.len())?.copy_from_slice(data);
-    Frame::new_standard(CAN_REPLY_ID, &payload[..2 + data.len()]).ok()
-}
-
-pub(super) fn command_info() -> impl Iterator<Item = (&'static str, Option<u8>, &'static str)> {
-    COMMANDS
-        .iter()
-        .map(|entry| (entry.name, entry.can_opcode, entry.help))
+pub(super) fn command_info() -> impl Iterator<Item = (&'static str, &'static str)> {
+    COMMANDS.iter().map(|entry| (entry.name, entry.help))
 }
 
 pub(super) fn execute(text: &str) -> Reply {
@@ -95,16 +67,6 @@ pub(super) fn execute(text: &str) -> Reply {
     if args == "help" {
         Reply::text(entry.help)
     } else {
-        (entry.run)(Request::Uart(args))
+        (entry.run)(args)
     }
-}
-
-pub(super) fn execute_can(opcode: u8, args: &[u8]) -> Reply {
-    let Some(entry) = COMMANDS
-        .iter()
-        .find(|entry| entry.can_opcode == Some(opcode))
-    else {
-        return Reply::Error(CommandError::UnknownCommand);
-    };
-    (entry.run)(Request::Can { opcode, args })
 }

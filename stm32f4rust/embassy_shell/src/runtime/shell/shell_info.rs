@@ -1,12 +1,10 @@
 use super::commands;
-use super::config::{
-    CAN_REPLY_ID, CAN_REQUEST_ID, UART_HISTORY_CAPACITY, UART_MAX_LINE_BYTES, UART_PROMPT,
-};
+use super::config::{UART_HISTORY_CAPACITY, UART_MAX_LINE_BYTES, UART_PROMPT};
 use super::shell::UartMode;
-use crate::runtime::config::{CAN1_BITRATE, UART1_BAUD_RATE};
+use crate::runtime::config::uart::UART1_BAUD_RATE;
 use core::fmt::{self, Write};
 
-/// 读取指定字节范围，CAN 和 UART 共用同一份 UTF-8 报告。
+/// 分段读取串口 Shell 的 UTF-8 配置报告。
 pub(super) fn read(mode: &UartMode, offset: usize, output: &mut [u8]) -> usize {
     let mut chunk = ReportChunk {
         skip: offset,
@@ -26,22 +24,11 @@ fn write_report(output: &mut impl Write, mode: &UartMode) -> fmt::Result {
     write!(output, "shell-info begin\r\n")?;
     write!(
         output,
-        "can_request_id=0x{CAN_REQUEST_ID:03X} can_reply_id=0x{CAN_REPLY_ID:03X} can_bitrate={CAN1_BITRATE}\r\n",
-    )?;
-    write!(
-        output,
         "uart_mode={mode} uart_baud_rate={UART1_BAUD_RATE} uart_max_line_bytes={UART_MAX_LINE_BYTES} uart_history_capacity={UART_HISTORY_CAPACITY}\r\n",
     )?;
     write!(output, "uart_prompt={UART_PROMPT:?}\r\n")?;
-    for (name, opcode, help) in commands::command_info() {
-        if let Some(opcode) = opcode {
-            write!(
-                output,
-                "command name={name} opcode=0x{opcode:02X} help={help}\r\n"
-            )?;
-        } else {
-            write!(output, "command name={name} opcode=none help={help}\r\n")?;
-        }
+    for (name, help) in commands::command_info() {
+        write!(output, "command name={name} help={help}\r\n")?;
     }
     write!(output, "shell-info end\r\n")
 }

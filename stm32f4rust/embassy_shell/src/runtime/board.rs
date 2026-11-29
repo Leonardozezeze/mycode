@@ -2,7 +2,10 @@
 //! TIM9 由 embassy-time 独占；TIM1/TIM8、TIM2/TIM5 留给电机和编码器。
 //! TIM9 共用 TIM1_BRK_TIM9 中断，后续使用 TIM1 刹车功能时需协调中断处理。
 
-use super::config::{CAN1_BITRATE, UART1_BAUD_RATE, UART1_RX_DMA_BUFFER_BYTES};
+use super::config::{
+    can::CAN1_BITRATE,
+    uart::{UART1_BAUD_RATE, UART1_RX_DMA_BUFFER_BYTES},
+};
 use crate::drivers::uart::{UartLink, init_uart};
 use embassy_executor::Spawner;
 use embassy_stm32::{

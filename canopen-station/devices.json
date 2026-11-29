@@ -1,0 +1,37 @@
+{
+  "format": 1,
+  "devices": [
+    {
+      "id": "CANopen Virtual Sensor",
+      "name": "CANopen Virtual Sensor",
+      "productName": "CANopen Virtual Sensor",
+      "revision": 0,
+      "eds": "CANopen Virtual Sensor.eds",
+      "note": ""
+    },
+    {
+      "id": "Embassy CANopen",
+      "name": "Embassy CANopen",
+      "productName": "Embassy CANopen",
+      "revision": 0,
+      "eds": "Embassy CANopen.eds",
+      "note": ""
+    }
+  ],
+  "bindings": [
+    {
+      "interface": "can0",
+      "node": 16,
+      "device": "CANopen Virtual Sensor",
+      "note": "",
+      "confirmed": false
+    },
+    {
+      "interface": "can0",
+      "node": 17,
+      "device": "Embassy CANopen",
+      "note": "",
+      "confirmed": false
+    }
+  ]
+}

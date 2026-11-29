@@ -60,8 +60,6 @@ void ProtocolParser::resetStream()
     m_rateClock.invalidate();
     m_rateFrames = 0;
     m_updateHz = qQNaN();
-    m_latestCan = {};
-    m_canUpdateTime.fill(qQNaN());
 }
 
 void ProtocolParser::feed(const QByteArray &data)
@@ -147,45 +145,7 @@ void ProtocolParser::feed(const QByteArray &data)
     }
 }
 
-void ProtocolParser::feedCan(const QByteArray &payload, CanTelemetry kind)
-{
-    if (payload.size() != (kind == CanTelemetry::Actuator ? kFloatBytes + 1 : 2 * kFloatBytes))
-    {
-        ++m_errors;
-        return;
-    }
-    const double first = readFloatLE(payload.constData());
-    const double second = kind == CanTelemetry::Actuator
-        ? double(uchar(payload[kFloatBytes])) : readFloatLE(payload.constData() + kFloatBytes);
-    if (!qIsFinite(first) || !qIsFinite(second) ||
-        (kind == CanTelemetry::Quality && (first < 0 || first > 1 || second < 0 || second > 1)) ||
-        (kind == CanTelemetry::Actuator && (first < 0 || first > 100 ||
-                                          second > int(ActuatorState::Fault))))
-    {
-        ++m_errors;
-        return;
-    }
-
-    TelemetrySample frame;
-    switch (kind)
-    {
-    case CanTelemetry::Quality:
-        frame.impurityRate = first * 100;
-        frame.crushRate = second * 100;
-        break;
-    case CanTelemetry::Speed:
-        frame.rpm = first;
-        frame.targetRpm = second;
-        break;
-    case CanTelemetry::Actuator:
-        frame.actuatorPosition = first;
-        frame.actuatorState = ActuatorState(int(second));
-        break;
-    }
-    handleFrame(frame, kind);
-}
-
-void ProtocolParser::handleFrame(TelemetrySample frame, std::optional<CanTelemetry> kind)
+void ProtocolParser::handleFrame(TelemetrySample frame)
 {
     frame.index = m_frameIndex++;
     frame.time = double(m_sessionClock.nsecsElapsed()) / 1e9;
@@ -218,57 +178,20 @@ void ProtocolParser::handleFrame(TelemetrySample frame, std::optional<CanTelemet
     if (m_frameHandler)
         m_frameHandler(frame);
 
-    // 每个 CAN 报文独立采样；状态卡显示各报文最近一次有效值。
-    auto latest = frame;
-    if (kind)
-    {
-        switch (*kind)
-        {
-        case CanTelemetry::Quality:
-            m_latestCan.crushRate = frame.crushRate;
-            m_latestCan.impurityRate = frame.impurityRate;
-            break;
-        case CanTelemetry::Speed:
-            m_latestCan.rpm = frame.rpm;
-            m_latestCan.targetRpm = frame.targetRpm;
-            break;
-        case CanTelemetry::Actuator:
-            m_latestCan.actuatorPosition = frame.actuatorPosition;
-            m_latestCan.actuatorState = frame.actuatorState;
-            break;
-        }
-        m_canUpdateTime[int(*kind)] = frame.time;
-        const auto fresh = [&](CanTelemetry channel)
-        { return frame.time - m_canUpdateTime[int(channel)] < 2.0; };
-        if (fresh(CanTelemetry::Quality))
-        {
-            latest.crushRate = m_latestCan.crushRate;
-            latest.impurityRate = m_latestCan.impurityRate;
-        }
-        if (fresh(CanTelemetry::Speed))
-        {
-            latest.rpm = m_latestCan.rpm;
-            latest.targetRpm = m_latestCan.targetRpm;
-        }
-        if (fresh(CanTelemetry::Actuator))
-        {
-            latest.actuatorPosition = m_latestCan.actuatorPosition;
-            latest.actuatorState = m_latestCan.actuatorState;
-        }
-    }
     MachineStatus status;
-    status.crushRate = latest.crushRate;
-    status.impurityRate = latest.impurityRate;
+    status.crushRate = frame.crushRate;
+    status.impurityRate = frame.impurityRate;
     if (m_qualityFrames)
     {
         status.crushRateAvg = m_crushSum / double(m_qualityFrames);
         status.impurityRateAvg = m_impuritySum / double(m_qualityFrames);
     }
-    status.rpm = latest.rpm;
-    status.rpmTarget = latest.targetRpm;
-    status.actuatorPosition = latest.actuatorPosition;
-    status.actuatorState = latest.actuatorState;
-    status.running = qAbs(latest.rpm) > 0.0; // 正反转都算运行
+    status.rpm = frame.rpm;
+    status.rpmTarget = frame.targetRpm;
+    status.actuatorPosition = frame.actuatorPosition;
+    status.actuatorPositionMm = frame.actuatorPositionMm;
+    status.actuatorState = frame.actuatorState;
+    status.running = qAbs(frame.rpm) > 0.0; // 正反转都算运行
     status.frames = m_frames;
     status.errors = m_errors;
     status.updateHz = m_updateHz;

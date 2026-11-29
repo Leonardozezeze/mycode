@@ -5,8 +5,8 @@ use crate::{
         board::Devices,
         shell::commands::{bind_can1, bind_uart1},
         tasks::{
-            actuator_task, can_shell_task, can_task, can_telemetry_task, heartbeat, speed_control,
-            uart_shell_task,
+            actuator_task, automatic, can_shell_task, can_task, can_telemetry_task, heartbeat,
+            speed_control, uart_shell_task,
         },
     },
 };
@@ -22,9 +22,18 @@ pub async fn run(devices: Devices, spawner: Spawner) -> ! {
             devices.encoder,
         ))
         .expect("failed to spawn speed control task");
+
+    // 启动时将推杆回零交给同一个任务，Shell 启动后仍可取消。
+    assert!(
+        actuator_task::submit(actuator_task::ActuatorCommand::Home),
+        "failed to queue startup actuator homing"
+    );
     spawner
         .spawn(actuator_task::actuator_task(devices.actuator))
         .expect("failed to spawn actuator task");
+    spawner
+        .spawn(automatic::automatic_task())
+        .expect("failed to spawn automatic control task");
 
     bind_uart1(devices.uart1);
     spawner

@@ -1,4 +1,4 @@
-use crate::runtime::config::{CAN_RX_QUEUE_CAPACITY, CAN_TX_QUEUE_CAPACITY};
+use crate::runtime::config::can::{CAN_RX_QUEUE_CAPACITY, CAN_TX_QUEUE_CAPACITY};
 use core::cell::Cell;
 use embassy_stm32::can::{Frame, enums::BusError, frame::Envelope};
 use embassy_sync::{

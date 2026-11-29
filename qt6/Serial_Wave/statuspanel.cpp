@@ -7,10 +7,10 @@
 #include <QFrame>
 #include <QFontDatabase>
 #include <QSpacerItem>
-#include <QTime>
 #include <QtMath>
 #include <QTimer>
 #include <QProgressBar>
+#include <algorithm>
 
 namespace
 {
@@ -20,10 +20,11 @@ namespace
 constexpr QRgb kColorAlarm = 0xef5350;   // 报警/偏差红
 constexpr QRgb kColorRunning = 0x66bb6a; // 运行绿
 constexpr QRgb kColorMuted = 0x9a9a9a;   // 停止/灰色
+constexpr int freshnessMs = 2000;
 
 QString fmt(double value, int decimals, const QString &unit)
 {
-    if (qIsNaN(value))
+    if (!qIsFinite(value))
         return QStringLiteral("--");
     return QString::number(value, 'f', decimals) + QLatin1Char(' ') + unit;
 }
@@ -94,9 +95,9 @@ StatusPanel::StatusPanel(QWidget *parent) : QWidget(parent)
     m_actuatorProgress->setValue(0);
     actuator->layout()->addWidget(m_actuatorProgress);
     grid->addWidget(actuator, 3, 0, 1, 2);
-    auto *actuatorState = createCard(tr("推杆状态"), &m_lblActuatorState);
-    m_lblActuatorState->setObjectName("actuatorStateValue");
-    grid->addWidget(actuatorState, 3, 2, 1, 2);
+    auto *autoMode = createCard(tr("自动控制状态"), &m_lblAutoMode);
+    m_lblAutoMode->setObjectName("autoControlStateValue");
+    grid->addWidget(autoMode, 3, 2, 1, 2);
 
     // 通信统计
     auto *commBar = new QFrame(this);
@@ -184,43 +185,92 @@ void StatusPanel::setValue(QLabel *label, const QString &text, const QColor &col
 
 void StatusPanel::updateStatus(const MachineStatus &status)
 {
-    setValue(m_lblCrushRate, fmt(status.crushRate, 1, "%"));
-    setValue(m_lblCrushAvg, fmt(status.crushRateAvg, 1, "%"));
-    setValue(m_lblImpurityRate, fmt(status.impurityRate, 1, "%"));
-    setValue(m_lblImpurityAvg, fmt(status.impurityRateAvg, 1, "%"));
-
-    setValue(m_lblFrames, QString::number(status.frames));
-    setValue(m_lblErrors, QString::number(status.errors),
-             status.errors > 0 ? QColor(kColorAlarm) : QColor());
-    setValue(m_lblHz, fmt(status.updateHz, 1, "Hz"));
-    setValue(m_lblLastUpdate, QTime::currentTime().toString("HH:mm:ss"));
+    m_fromBindings = false;
     m_latest = status;
+    m_lastUpdate = QTime::currentTime();
     m_hasData = true;
     m_lastReceived.start();
     refreshFreshness();
 }
 
+void StatusPanel::updateTelemetry(const TelemetrySample &sample)
+{
+    if (!m_connected || m_playback)
+        return;
+    const auto values = sample.values();
+    if (std::none_of(values.cbegin(), values.cbegin() + waveformChannelCount, [](double value)
+    {
+        return qIsFinite(value);
+    }))
+        return;
+    if (!m_fromBindings)
+    {
+        reset();
+        m_fromBindings = true;
+    }
+
+    const std::array<double *, waveformChannelCount> current{
+        &m_latest.crushRate, &m_latest.impurityRate, &m_latest.rpm, &m_latest.rpmTarget, &m_latest.actuatorPosition
+    };
+    const std::array<double *, 2> averages{&m_latest.crushRateAvg, &m_latest.impurityRateAvg};
+    for (int channel = 0; channel < waveformChannelCount; ++channel)
+    {
+        const double value = values[channel];
+        if (!qIsFinite(value))
+            continue;
+        *current[channel] = value;
+        m_channelAge[channel].start();
+        if (channel < int(averages.size()))
+        {
+            auto &average = *averages[channel];
+            const auto count = ++m_qualityCount[channel];
+            average = count == 1 ? value : average + (value - average) / double(count);
+        }
+    }
+
+    const bool resuming = !m_hasData || m_lastReceived.elapsed() >= freshnessMs;
+    ++m_latest.frames;
+    if (resuming)
+    {
+        m_rateFrames = 0;
+        m_latest.updateHz = qQNaN();
+        m_rateClock.start();
+    }
+    else
+    {
+        ++m_rateFrames;
+        if (const auto elapsed = m_rateClock.elapsed(); elapsed >= 1000)
+        {
+            m_latest.updateHz = double(m_rateFrames) * 1000.0 / double(elapsed);
+            m_rateFrames = 0;
+            m_rateClock.start();
+        }
+    }
+    m_lastUpdate = QTime::currentTime();
+    m_hasData = true;
+    m_lastReceived.start();
+    if (resuming)
+        refreshFreshness();
+}
+
 void StatusPanel::reset()
 {
-    setValue(m_lblCrushRate, QStringLiteral("--"));
-    setValue(m_lblCrushAvg, QStringLiteral("--"));
-    setValue(m_lblImpurityRate, QStringLiteral("--"));
-    setValue(m_lblImpurityAvg, QStringLiteral("--"));
-    setValue(m_lblRunState, tr("停止"), QColor(kColorMuted));
-    setValue(m_lblActuatorPosition, QStringLiteral("--"));
-    setValue(m_lblActuatorState, tr("暂无数据"), QColor(kColorMuted));
-    m_actuatorProgress->setValue(0);
-    setValue(m_lblFrames, QStringLiteral("0"));
-    setValue(m_lblErrors, QStringLiteral("0"));
-    setValue(m_lblHz, QStringLiteral("--"));
-    setValue(m_lblLastUpdate, QStringLiteral("--"));
+    m_latest = {};
+    m_fromBindings = false;
     m_hasData = false;
     m_lastReceived.invalidate();
+    m_lastUpdate = {};
+    m_channelAge = {};
+    m_qualityCount = {};
+    m_rateClock.invalidate();
+    m_rateFrames = 0;
     refreshFreshness();
 }
 
 void StatusPanel::setConnected(bool connected)
 {
+    m_autoMode.reset();
+    m_lastAutoMode.invalidate();
     m_connected = connected;
     if (connected)
     {
@@ -228,6 +278,17 @@ void StatusPanel::setConnected(bool connected)
         reset();
     }
     refreshFreshness();
+}
+
+bool StatusPanel::updateAutoMode(bool enabled)
+{
+    if (!m_connected || m_playback)
+        return false;
+    const bool changed = m_autoMode && *m_autoMode != enabled;
+    m_autoMode = enabled;
+    m_lastAutoMode.start();
+    refreshFreshness();
+    return changed;
 }
 
 void StatusPanel::setReplayMode(bool playback)
@@ -241,7 +302,13 @@ void StatusPanel::setReplayMode(bool playback)
 void StatusPanel::refreshFreshness()
 {
     const bool fresh =
-        m_connected && m_hasData && m_lastReceived.isValid() && m_lastReceived.elapsed() < 2000;
+        m_connected && m_hasData && m_lastReceived.isValid() && m_lastReceived.elapsed() < freshnessMs;
+    const auto channelFresh = [this, fresh](int channel)
+    {
+        const auto &age = m_channelAge[channel];
+        return fresh && (!m_fromBindings || (age.isValid() && age.elapsed() < freshnessMs));
+    };
+    const bool rpmFresh = channelFresh(2);
     if (m_playback)
         setValue(m_lblRunState, tr("历史回看"), QColor(kColorMuted));
     else if (!m_connected)
@@ -252,47 +319,55 @@ void StatusPanel::refreshFreshness()
         setValue(m_lblRunState, tr("数据过期"), QColor(kColorAlarm));
     else if (m_latest.alarm)
         setValue(m_lblRunState, tr("报警"), QColor(kColorAlarm));
-    else if (!qIsFinite(m_latest.rpm))
+    else if (!rpmFresh || !qIsFinite(m_latest.rpm))
         setValue(m_lblRunState, tr("暂无电机数据"), QColor(kColorMuted));
+    else if (m_fromBindings)
+        setValue(m_lblRunState, m_latest.rpm == 0 ? tr("转速为零") : tr("转速非零"),
+                 QColor(m_latest.rpm == 0 ? kColorMuted : kColorRunning));
     else
         setValue(m_lblRunState, m_latest.running ? tr("运行中") : tr("停止"),
                  QColor(m_latest.running ? kColorRunning : kColorMuted));
-    const bool showMotorValues = fresh || (m_playback && m_hasData);
-    setValue(m_lblRpm, fmt(showMotorValues ? m_latest.rpm : qQNaN(), 0, "rpm"));
-    setValue(m_lblRpmTarget, fmt(showMotorValues ? m_latest.rpmTarget : qQNaN(), 0, "rpm"));
-    setValue(m_lblRpmError, fmt(showMotorValues ? m_latest.rpm - m_latest.rpmTarget : qQNaN(), 0, "rpm"));
-    for (auto *label : {m_lblCrushRate, m_lblCrushAvg, m_lblImpurityRate, m_lblImpurityAvg})
-    {
-        const QString css = fresh ? QString() : QStringLiteral("color: #858585;");
-        if (label->styleSheet() != css)
-            label->setStyleSheet(css);
-    }
+    const bool replayValues = m_playback && m_hasData;
+    const double rpm = rpmFresh || replayValues ? m_latest.rpm : qQNaN();
+    const double target = channelFresh(3) || replayValues ? m_latest.rpmTarget : qQNaN();
+    setValue(m_lblRpm, fmt(rpm, 0, "rpm"));
+    setValue(m_lblRpmTarget, fmt(target, 0, "rpm"));
+    setValue(m_lblRpmError, fmt(rpm - target, 0, "rpm"));
+
+    const bool crushFresh = channelFresh(0);
+    const bool impurityFresh = channelFresh(1);
+    const QColor staleQuality(0x858585);
+    setValue(m_lblCrushRate, fmt(!m_fromBindings || crushFresh ? m_latest.crushRate : qQNaN(), 1, "%"),
+             crushFresh ? QColor() : staleQuality);
+    setValue(m_lblImpurityRate, fmt(!m_fromBindings || impurityFresh ? m_latest.impurityRate : qQNaN(), 1, "%"),
+             impurityFresh ? QColor() : staleQuality);
+    setValue(m_lblCrushAvg, fmt(m_latest.crushRateAvg, 1, "%"), crushFresh ? QColor() : staleQuality);
+    setValue(m_lblImpurityAvg, fmt(m_latest.impurityRateAvg, 1, "%"), impurityFresh ? QColor() : staleQuality);
+
+    const bool actuatorFresh = channelFresh(4);
     const bool hasActuator = m_hasData && qIsFinite(m_latest.actuatorPosition) &&
-                             m_latest.actuatorPosition >= 0 && m_latest.actuatorPosition <= 100;
-    setValue(m_lblActuatorPosition, hasActuator ? fmt(m_latest.actuatorPosition, 1, "%") : QStringLiteral("--"),
-             fresh && hasActuator ? QColor() : QColor(kColorMuted));
+                             m_latest.actuatorPosition >= 0 && m_latest.actuatorPosition <= 100 &&
+                             (!m_fromBindings || actuatorFresh);
+    auto position = hasActuator ? fmt(m_latest.actuatorPosition, 1, "%") : QStringLiteral("--");
+    if (hasActuator && qIsFinite(m_latest.actuatorPositionMm))
+        position += QStringLiteral(" · ") + fmt(m_latest.actuatorPositionMm, 2, "mm");
+    setValue(m_lblActuatorPosition, position,
+             actuatorFresh && hasActuator ? QColor() : QColor(kColorMuted));
     m_actuatorProgress->setValue(hasActuator ? qRound(m_latest.actuatorPosition * 10) : 0);
-    m_actuatorProgress->setEnabled(fresh && hasActuator);
-    QString actuatorState;
-    QColor actuatorColor(kColorMuted);
-    if (m_playback) actuatorState = tr("历史回看");
-    else if (!m_connected) actuatorState = tr("未连接");
-    else if (!hasActuator) actuatorState = tr("暂无数据");
-    else if (!fresh) { actuatorState = tr("数据过期"); actuatorColor = QColor(kColorAlarm); }
+    m_actuatorProgress->setEnabled(actuatorFresh && hasActuator);
+    const bool autoModeFresh = m_lastAutoMode.isValid() && m_lastAutoMode.elapsed() < freshnessMs;
+    if (m_playback)
+        setValue(m_lblAutoMode, tr("历史回看"), QColor(kColorMuted));
+    else if (!m_connected)
+        setValue(m_lblAutoMode, tr("未连接"), QColor(kColorMuted));
+    else if (!m_autoMode || !autoModeFresh)
+        setValue(m_lblAutoMode, tr("状态未知"), QColor(kColorMuted));
     else
-    {
-        switch (m_latest.actuatorState)
-        {
-        case ActuatorState::Stopped: actuatorState = tr("停止"); break;
-        case ActuatorState::Extending: actuatorState = tr("伸出中"); actuatorColor = QColor(kColorRunning); break;
-        case ActuatorState::Retracting: actuatorState = tr("缩回中"); actuatorColor = QColor(kColorRunning); break;
-        case ActuatorState::FullyRetracted: actuatorState = tr("已完全缩回"); break;
-        case ActuatorState::FullyExtended: actuatorState = tr("已完全伸出"); break;
-        case ActuatorState::Fault: actuatorState = tr("故障"); actuatorColor = QColor(kColorAlarm); break;
-        default: actuatorState = tr("状态未知"); break;
-        }
-    }
-    setValue(m_lblActuatorState, actuatorState, actuatorColor);
-    if (!fresh)
-        setValue(m_lblHz, QStringLiteral("--"));
+        setValue(m_lblAutoMode, *m_autoMode ? tr("自动模式") : tr("手动模式"),
+                 QColor(*m_autoMode ? kColorRunning : kColorMuted));
+    setValue(m_lblFrames, QString::number(m_latest.frames));
+    setValue(m_lblErrors, m_fromBindings ? QStringLiteral("--") : QString::number(m_latest.errors),
+             m_latest.errors > 0 ? QColor(kColorAlarm) : QColor());
+    setValue(m_lblHz, fmt(fresh ? m_latest.updateHz : qQNaN(), 1, "Hz"));
+    setValue(m_lblLastUpdate, m_lastUpdate.isValid() ? m_lastUpdate.toString("HH:mm:ss") : QStringLiteral("--"));
 }

@@ -1,7 +1,7 @@
 //! Embassy UART：DMA 异步发送，DMA 环形缓冲持续接收。
 //! 业务直接共享 UartLink，硬件由后台收发任务独占。
 
-use crate::runtime::config;
+use crate::runtime::config::uart as config;
 use core::{
     fmt::{self, Write},
     sync::atomic::{AtomicU32, Ordering},

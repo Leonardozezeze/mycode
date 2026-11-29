@@ -1,6 +1,6 @@
 //! 心跳任务：定时闪灯，并以非阻塞方式发送心跳日志。
 use crate::drivers::uart::{UartLink, uart_print};
-use crate::runtime::config;
+use crate::runtime::config::heartbeat::HEARTBEAT_PERIOD_MS;
 use core::sync::atomic::{AtomicU32, Ordering};
 use embassy_stm32::gpio::Output;
 use embassy_time::{Duration, Instant, Ticker};
@@ -14,7 +14,7 @@ pub fn heartbeat_log_dropped() -> u32 {
 
 #[embassy_executor::task]
 pub async fn heartbeat_task(mut led: Output<'static>, uart1: &'static UartLink) {
-    let mut ticker = Ticker::every(Duration::from_millis(config::HEARTBEAT_PERIOD_MS));
+    let mut ticker = Ticker::every(Duration::from_millis(HEARTBEAT_PERIOD_MS));
     loop {
         ticker.next().await;
         led.toggle();

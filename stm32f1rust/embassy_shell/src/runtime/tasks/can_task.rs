@@ -14,6 +14,7 @@ pub async fn can_rx_task(mut rx: CanRx<'static>, link: &'static CanLink) {
         if let Err(error) = &event {
             link.record_bus_error(error);
         }
-        link.rx_queue.send(event).await;
+        // 接收队列满时丢弃当前事件，继续接收并统计总线错误。
+        let _ = link.rx_queue.try_send(event);
     }
 }

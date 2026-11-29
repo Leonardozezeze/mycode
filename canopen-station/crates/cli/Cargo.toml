@@ -1,0 +1,7 @@
+[package]
+name = "station-cli"
+version.workspace = true
+edition.workspace = true
+[dependencies]
+station-protocol = { path = "../protocol" }
+serde_json.workspace = true

@@ -1,0 +1,9 @@
+/target
+**/*.rs.bk
+node_modules/
+web/dist/
+.env
+.env.local
+*.log
+node-notes.json
+node-notes.json.tmp

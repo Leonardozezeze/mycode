@@ -24,6 +24,7 @@ tags
 .directory
 *.debug
 Makefile*
+!/third_party/CANopenNode/example/Makefile
 *.prl
 *.app
 moc_*.cpp

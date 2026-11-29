@@ -4,7 +4,7 @@ use crate::{
     runtime::{
         board::Devices,
         shell::commands::{bind_can1, bind_uart1},
-        tasks::{can_shell_task, can_task, heartbeat, uart_shell_task},
+        tasks::{can_task, heartbeat, uart_shell_task},
     },
 };
 use embassy_executor::Spawner;
@@ -40,9 +40,6 @@ async fn can_start_task(mut can: Can<'static>, spawner: Spawner) {
     spawner
         .spawn(can_task::can_rx_task(rx, can_link))
         .expect("can_rx_task init failed");
-    spawner
-        .spawn(can_shell_task::can_shell_task(can_link))
-        .expect("can_shell_task init failed");
     bind_can1(can_link);
 
     // 保持 CAN 句柄存活，避免 Drop 重置正在收发的外设。

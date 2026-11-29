@@ -37,43 +37,22 @@ QWidget* ConfigStatusPanel::createConfigWidget()
     auto *config = new QTabWidget(card);
     config->setObjectName("communicationConfigTabs");
     config->setDocumentMode(true);
-    config->addTab(createSensorConfig(), tr("传感数据接收"));
+    m_canPanel = new CanPanel(config);
+    m_canPanel->setObjectName("canConfigPanel");
+    config->addTab(m_canPanel, tr("CAN 配置"));
 
-    auto *console = new QTabWidget(config);
-    console->setObjectName("consoleConfigTabs");
-    console->setDocumentMode(true);
-    m_consoleSerialPanel = new SerialPanel(console, {}, QStringLiteral("console/uart"));
+    m_consoleSerialPanel = new SerialPanel(config, {}, QStringLiteral("console/uart"));
     m_consoleSerialPanel->setObjectName("consoleUartPanel");
-    const int uartIndex = console->addTab(m_consoleSerialPanel, tr("UART"));
-    connect(m_consoleSerialPanel, &SerialPanel::connectionChanged, console,
-            [console, uartIndex](bool connected)
-            { console->setTabText(uartIndex, connected ? tr("UART · 已连接") : tr("UART")); });
-    m_consoleCanPanel = new CanPanel(console, CanPanel::Role::Console);
-    m_consoleCanPanel->setObjectName("consoleCanPanel");
-    const int canIndex = console->addTab(m_consoleCanPanel, tr("CAN"));
-    connect(m_consoleCanPanel, &CanPanel::connectionChanged, console,
-            [console, canIndex](bool connected)
-            { console->setTabText(canIndex, connected ? tr("CAN · 已连接") : tr("CAN")); });
-#ifdef Q_OS_LINUX
-    console->setCurrentIndex(canIndex);
-#endif
-    config->addTab(console, tr("控制台配置"));
+    const int uartIndex = config->addTab(m_consoleSerialPanel, tr("UART 控制台"));
+    connect(m_consoleSerialPanel, &SerialPanel::connectionChanged, config,
+            [config, uartIndex](bool connected)
+            {
+                config->setTabText(uartIndex, connected ? tr("UART 控制台 · 在线") : tr("UART 控制台"));
+            });
     cardLayout->addWidget(config);
     return card;
 }
 
-QWidget* ConfigStatusPanel::createSensorConfig()
-{
-    auto *configWidget = new QWidget;
-    configWidget->setObjectName("configWidget");
-    auto *configInner = new QVBoxLayout(configWidget);
-    configInner->setContentsMargins(4, 4, 4, 0);
-    configInner->setSpacing(3);
-    m_canPanel = new CanPanel(configWidget);
-    m_canPanel->setObjectName("sensorCanPanel");
-    configInner->addWidget(m_canPanel, 1);
-    return configWidget;
-}
 CanPanel* ConfigStatusPanel::canPanel() const
 {
     return m_canPanel;
@@ -81,10 +60,6 @@ CanPanel* ConfigStatusPanel::canPanel() const
 SerialPanel* ConfigStatusPanel::consoleSerialPanel() const
 {
     return m_consoleSerialPanel;
-}
-CanPanel* ConfigStatusPanel::consoleCanPanel() const
-{
-    return m_consoleCanPanel;
 }
 StatusPanel* ConfigStatusPanel::statusPanel() const
 {

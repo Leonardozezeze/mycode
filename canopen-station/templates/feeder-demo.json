@@ -1,0 +1,178 @@
+{
+  "format": 1,
+  "name": "进料机组（vcan 演示）",
+  "signals": [
+    {
+      "id": "sig-impurity",
+      "name": "含杂率",
+      "key": "impurity_rate",
+      "unit": "%",
+      "source": "canopenTpdo",
+      "address": {
+        "node": 5,
+        "pdo": 0,
+        "index": "0x2000",
+        "subindex": 0,
+        "offset": 0,
+        "bits": 32
+      },
+      "dataType": "0x0008",
+      "scale": 100,
+      "decimals": 2
+    },
+    {
+      "id": "sig-crush",
+      "name": "破碎率",
+      "key": "crush_rate",
+      "unit": "%",
+      "source": "canopenTpdo",
+      "address": {
+        "node": 5,
+        "pdo": 0,
+        "index": "0x2001",
+        "subindex": 0,
+        "offset": 32,
+        "bits": 32
+      },
+      "dataType": "0x0008",
+      "scale": 100,
+      "decimals": 2
+    },
+    {
+      "id": "sig-rpm",
+      "name": "实际转速",
+      "key": "motor_speed",
+      "unit": "rpm",
+      "source": "canopenTpdo",
+      "address": {
+        "node": 5,
+        "pdo": 1,
+        "index": "0x6040",
+        "subindex": 0,
+        "offset": 0,
+        "bits": 32
+      },
+      "dataType": "0x0004",
+      "scale": 1,
+      "decimals": 0
+    },
+    {
+      "id": "sig-target-rpm",
+      "name": "目标转速",
+      "key": "target_speed",
+      "unit": "rpm",
+      "source": "canopenTpdo",
+      "address": {
+        "node": 5,
+        "pdo": 1,
+        "index": "0x6041",
+        "subindex": 0,
+        "offset": 32,
+        "bits": 32
+      },
+      "dataType": "0x0004",
+      "scale": 1,
+      "decimals": 0
+    },
+    {
+      "id": "sig-run-state",
+      "name": "运行状态",
+      "key": "run_state",
+      "source": "canopenTpdo",
+      "address": {
+        "node": 5,
+        "pdo": 2,
+        "index": "0x2100",
+        "subindex": 0,
+        "offset": 0,
+        "bits": 8
+      },
+      "dataType": "0x0005",
+      "decimals": 0,
+      "visible": false,
+      "valueMap": [
+        {
+          "value": 0,
+          "text": "待机"
+        },
+        {
+          "value": 1,
+          "text": "运行",
+          "color": "#46A758"
+        },
+        {
+          "value": 2,
+          "text": "故障",
+          "color": "#E5484D"
+        }
+      ]
+    }
+  ],
+  "charts": [
+    {
+      "id": "chart-quality",
+      "title": "品质",
+      "signalIds": [
+        "sig-impurity",
+        "sig-crush"
+      ],
+      "autoY": false,
+      "yMin": 0,
+      "yMax": 20,
+      "weight": 1
+    },
+    {
+      "id": "chart-speed",
+      "title": "转速",
+      "signalIds": [
+        "sig-rpm",
+        "sig-target-rpm"
+      ],
+      "autoY": false,
+      "yMin": 0,
+      "yMax": 3000,
+      "weight": 1
+    }
+  ],
+  "cards": [
+    {
+      "id": "card-impurity",
+      "title": "含杂率",
+      "signalId": "sig-impurity",
+      "aggregate": "latest",
+      "showUnit": true
+    },
+    {
+      "id": "card-impurity-avg",
+      "title": "平均含杂率",
+      "signalId": "sig-impurity",
+      "aggregate": "average",
+      "showUnit": true
+    },
+    {
+      "id": "card-rpm",
+      "title": "实际转速",
+      "signalId": "sig-rpm",
+      "aggregate": "latest",
+      "showUnit": true
+    },
+    {
+      "id": "card-state",
+      "title": "运行状态",
+      "signalId": "sig-run-state",
+      "aggregate": "latest",
+      "useValueMap": true,
+      "showUnit": false
+    }
+  ],
+  "commands": [
+    {
+      "id": "read-device-type",
+      "label": "读取设备类型",
+      "kind": "sdoRead",
+      "node": "0x05",
+      "index": "0x1000",
+      "subindex": 0
+    }
+  ]
+}

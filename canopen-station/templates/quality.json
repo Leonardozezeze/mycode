@@ -1,0 +1,121 @@
+{
+  "format": 1,
+  "name": "含杂率与破碎率",
+  "devices": [
+    {
+      "node": "0x11",
+      "device": "Embassy CANopen",
+      "note": ""
+    },
+    {
+      "node": "0x10",
+      "device": "CANopen Virtual Sensor",
+      "note": ""
+    }
+  ],
+  "signals": [
+    {
+      "id": "sig-impurity",
+      "name": "含杂率",
+      "unit": "%",
+      "key": "impurity_rate",
+      "source": "canopenTpdo",
+      "address": {
+        "node": 16,
+        "pdo": 0,
+        "index": "0x2000",
+        "subindex": 0,
+        "offset": 0,
+        "bits": 32
+      },
+      "dataType": "0x0008",
+      "scale": 100.0,
+      "bias": 0.0,
+      "decimals": 2,
+      "visible": true,
+      "recorded": true
+    },
+    {
+      "id": "sig-crush",
+      "name": "破碎率",
+      "unit": "%",
+      "key": "crush_rate",
+      "source": "canopenTpdo",
+      "address": {
+        "node": 16,
+        "pdo": 0,
+        "index": "0x2001",
+        "subindex": 0,
+        "offset": 32,
+        "bits": 32
+      },
+      "dataType": "0x0008",
+      "scale": 100.0,
+      "bias": 0.0,
+      "decimals": 2,
+      "visible": true,
+      "recorded": true
+    }
+  ],
+  "charts": [
+    {
+      "id": "chart-quality",
+      "title": "品质",
+      "signalIds": [
+        "sig-impurity",
+        "sig-crush"
+      ],
+      "autoY": false,
+      "yMin": 0.0,
+      "yMax": 20.0,
+      "weight": 1,
+      "visible": true
+    }
+  ],
+  "cards": [
+    {
+      "id": "card-impurity",
+      "title": "含杂率",
+      "signalId": "sig-impurity",
+      "aggregate": "latest",
+      "useValueMap": true,
+      "showUnit": true
+    },
+    {
+      "id": "card-impurity-avg",
+      "title": "平均含杂率",
+      "signalId": "sig-impurity",
+      "aggregate": "average",
+      "useValueMap": true,
+      "showUnit": true
+    },
+    {
+      "id": "card-crush",
+      "title": "破碎率",
+      "signalId": "sig-crush",
+      "aggregate": "latest",
+      "useValueMap": true,
+      "showUnit": true
+    }
+  ],
+  "commands": [
+    {
+      "id": "read-device-type",
+      "label": "读取设备类型",
+      "kind": "sdoRead",
+      "node": "0x10",
+      "index": "0x1000",
+      "subindex": 0,
+      "valueText": "",
+      "pdoNumber": 0,
+      "fieldValues": [],
+      "nmtCommand": 0,
+      "syncPeriodMs": 100,
+      "syncOverflow": 0,
+      "payload": "",
+      "appendNewline": true,
+      "requireConfirm": false,
+      "confirmText": ""
+    }
+  ]
+}

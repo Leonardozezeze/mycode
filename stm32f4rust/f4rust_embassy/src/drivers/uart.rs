@@ -1,7 +1,7 @@
 //! Embassy UART：DMA 异步发送，DMA 环形缓冲持续接收。
 //! 业务直接共享 UartLink，硬件由后台收发任务独占。
 
-use crate::runtime::config;
+use crate::runtime::config::uart as config;
 use core::{
     cell::Cell,
     fmt::{self, Write},
@@ -24,7 +24,7 @@ macro_rules! init_uart {
         static LINK: ::static_cell::StaticCell<$crate::drivers::uart::UartLink> =
             ::static_cell::StaticCell::new();
 
-        $crate::runtime::tasks::uart_task::start(
+        $crate::runtime::tasks::uart::start(
             spawner,
             uart,
             RX_BUFFER.init_with(|| [0; $rx_buffer_bytes]),

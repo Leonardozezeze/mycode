@@ -3,6 +3,7 @@
 #include <QTemporaryDir>
 #include <QSettings>
 #include <QFile>
+#include <QFileDialog>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
@@ -19,7 +20,9 @@
 #include <QCheckBox>
 #include <QMenu>
 #include <QTableView>
+#include <QTreeWidget>
 #include <QTabBar>
+#include <QTabWidget>
 #include <QDialog>
 #include <QDoubleSpinBox>
 #include <QSpinBox>
@@ -47,6 +50,13 @@
 #include <QProgressBar>
 #include <QTableWidget>
 #include "mainwindow.h"
+#include "canopen/canopenclient.h"
+#include "canopen/canopenobjectdictionary.h"
+#include "canopen/canopenpdoeditorpanel.h"
+#include "canopen/canopenrpdopanel.h"
+#include "canopen/canopensdopanel.h"
+#include "canopen/canopentpdotypes.h"
+#include "canopen/canopenwavebinding.h"
 #include "canpanel.h"
 #include "serialpanel.h"
 #include "wavepanel.h"
@@ -76,11 +86,15 @@ QByteArray frame(float crushRatio = 0.1f, float impurityRatio = 0.02f, float rpm
     }
     return b;
 }
-QByteArray canQualityFrame(float crushRatio = 0.1f, float impurityRatio = 0.02f)
+void appendSample(WavePanel *wave, double crushRate = 10.0)
 {
-    const auto serial = frame(crushRatio, impurityRatio);
-    return serial.mid(5, 4) + serial.mid(1, 4);
+    TelemetrySample sample;
+    sample.time = double(wave->sessionClock().nsecsElapsed()) / 1e9;
+    sample.crushRate = crushRate;
+    sample.impurityRate = 2.0;
+    wave->addSample(sample);
 }
+
 QByteArray actuatorFrame(float position = 50, ActuatorState state = ActuatorState::Extending)
 {
     auto packet = frame().left(17);
@@ -141,400 +155,947 @@ private slots:
         settings.setValue("serial/autoReconnect", false);
         settings.remove("wave");
     }
-    void canPayloadKeepsFrameBoundariesAndDecodesRates()
+    void canopenNodeHeartbeatAndSdoRead()
     {
-        ProtocolParser parser;
-        QVector<ProtocolFrame> samples;
-        parser.setFrameHandler([&](const auto &sample) { samples.append(sample); });
-        // 小端 float32：含杂率 0.125，破碎率 0.25。
-        const auto packet = QByteArray::fromHex("0000003e0000803e");
-        parser.feedCan(packet.left(4));
-        parser.feedCan(packet.mid(4));
-        parser.feedCan(packet + packet);
-        parser.feedCan(QByteArray::fromHex("0000807f0000803e")); // 无穷大
-        parser.feedCan(QByteArray::fromHex("0000c07f0000803e")); // NaN
-        parser.feedCan(QByteArray::fromHex("0000c03f0000803e")); // 1.5
-        QCOMPARE(parser.errorCount(), quint64(6));
-        QVERIFY(samples.isEmpty());
-        parser.feedCan(packet);
-        parser.feedCan(QByteArray::fromHex("000000000000803f")); // 0 与 1
-        QCOMPARE(parser.frameCount(), quint64(2));
-        QCOMPARE(samples[0].impurityRate, 12.5);
-        QCOMPARE(samples[0].crushRate, 25.0);
-        QCOMPARE(samples[1].impurityRate, 0.0);
-        QCOMPARE(samples[1].crushRate, 100.0);
-    }
-    void canConsoleBuildsCommandAndParameters()
-    {
-        CanCommandBar commands;
-        auto *id = commands.findChild<QLineEdit *>("canSendId");
-        auto *number = commands.findChild<QLineEdit *>("canCommandNumber");
-        auto *parameters = commands.findChild<QLineEdit *>("canCommandParameters");
-        auto *send = commands.findChild<QPushButton *>("canSendButton");
-        auto *feedback = commands.findChild<QLabel *>("canSendFeedback");
-        QSignalSpy submitted(&commands, &CanCommandBar::commandSubmitted);
-        QCOMPARE(id->text(), QString("0x401"));
-        parameters->setText("10 fF");
-        QVERIFY(feedback->text().contains("参数 2/7 字节 · DLC 3"));
-        number->setText("0x01");
-        QVERIFY(feedback->text().contains("DLC 3 · 01 10 FF"));
-        QVERIFY(!send->isEnabled());
-        QTest::keyClick(parameters, Qt::Key_Return);
-        QCOMPARE(submitted.count(), 0);
-
-        commands.setConnected(true);
-        for (const auto &invalidNumber : {"", "-1", "256", "0x100"})
+        QList<QPair<quint16, QByteArray>> sent;
+        CanopenClient client([&](quint16 id, const QByteArray &payload)
         {
-            number->setText(invalidNumber);
-            QVERIFY(!send->isEnabled());
-            QTest::keyClick(parameters, Qt::Key_Return);
-        }
-        number->setText("0x01");
-        for (const auto &invalidParameters : {"ABC", "A B", "A 123", "G1", "0x01"})
-        {
-            parameters->setText(invalidParameters);
-            QVERIFY(!send->isEnabled());
-            QTest::keyClick(parameters, Qt::Key_Return);
-        }
-        parameters->setText("00 01 02 03 04 05 06 07");
-        QVERIFY(feedback->text().contains("参数 8/7 字节"));
-        QVERIFY(!send->isEnabled());
-        QTest::keyClick(parameters, Qt::Key_Return);
-        QCOMPARE(submitted.count(), 0);
-
-        parameters->setText("AA 55");
-        send->click();
-        QCOMPARE(submitted.count(), 1);
-        QCOMPARE(submitted[0][0].toUInt(), quint32(0x401));
-        QCOMPARE(submitted[0][1].toByteArray(), QByteArray::fromHex("01aa55"));
-        QCOMPARE(parameters->text(), QString("AA 55"));
-
-        for (const auto &invalidId : {"", "2048", "0x800", "7FF", "6G1", "+651", "651, 652"})
-        {
-            id->setText(invalidId);
-            QVERIFY(!send->isEnabled());
-            QTest::keyClick(parameters, Qt::Key_Return);
-        }
-        QCOMPARE(submitted.count(), 1);
-        id->setText("0x651");
-        QVERIFY(feedback->text().contains("发送 ID 0x651"));
-        number->setText("255");
-        parameters->setText("00112233445566");
-        QVERIFY(feedback->text().contains("参数 7/7 字节 · DLC 8"));
-        QTest::keyClick(parameters, Qt::Key_Return);
-        QCOMPARE(submitted.count(), 2);
-        QCOMPARE(submitted[1][0].toUInt(), quint32(0x651));
-        QCOMPARE(submitted[1][1].toByteArray(), QByteArray::fromHex("ff00112233445566"));
-
-        id->setText("2047");
-        number->setText("0");
-        parameters->clear();
-        QVERIFY(feedback->text().contains("参数 0/7 字节 · DLC 1"));
-        send->click();
-        QCOMPARE(submitted.count(), 3);
-        QCOMPARE(submitted[2][0].toUInt(), quint32(0x7FF));
-        QCOMPARE(submitted[2][1].toByteArray(), QByteArray(1, '\0'));
-        id->setText("0");
-        send->click();
-        QCOMPARE(submitted.count(), 4);
-        QCOMPARE(submitted[3][0].toUInt(), quint32(0));
-        commands.setConnected(false);
-        QVERIFY(!send->isEnabled());
-    }
-    void canConsoleRemembersLastSendId()
-    {
-        QSettings settings;
-        settings.remove("command/canSendIdText");
-        const auto cleanup = qScopeGuard([&] { settings.remove("command/canSendIdText"); });
-        {
-            CanCommandBar commands;
-            commands.setConnected(true);
-            auto *id = commands.findChild<QLineEdit *>("canSendId");
-            auto *number = commands.findChild<QLineEdit *>("canCommandNumber");
-            auto *parameters = commands.findChild<QLineEdit *>("canCommandParameters");
-            QCOMPARE(id->text(), QString("0x401"));
-            id->setText("1953");
-            number->setText("0x02");
-            parameters->setText("AA");
-            QSignalSpy submitted(&commands, &CanCommandBar::commandSubmitted);
-            commands.findChild<QPushButton *>("canSendButton")->click();
-            QCOMPARE(submitted.count(), 1);
-            QVERIFY(!settings.contains("command/canSendIdText"));
-            commands.rememberQueuedSendId(submitted.at(0).at(0).toUInt());
-        }
-        CanCommandBar restored;
-        QCOMPARE(restored.findChild<QLineEdit *>("canSendId")->text(), QString("1953"));
-
-        settings.remove("command/canSendIdText");
-        settings.setValue("command/canSendId", "650");
-        const auto legacyCleanup = qScopeGuard([&] { settings.remove("command/canSendId"); });
-        CanCommandBar migrated;
-        QCOMPARE(migrated.findChild<QLineEdit *>("canSendId")->text(), QString("0x650"));
-
-        // 配置里的非法值回退到默认 ID。
-        QSettings().setValue("command/canSendIdText", "2048");
-        CanCommandBar fallback;
-        QCOMPARE(fallback.findChild<QLineEdit *>("canSendId")->text(), QString("0x401"));
-    }
-    void canNumberConverterFormatsParameterBytes()
-    {
-        CanCommandBar commands;
-        auto *tool = commands.findChild<QPushButton *>("canNumberConverterButton");
-        QVERIFY(tool->isEnabled());
-        QTimer::singleShot(0, &commands, [&]
-        {
-            auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
-            QVERIFY(dialog);
-            const auto close = qScopeGuard([&] { dialog->reject(); });
-            auto *decimal = dialog->findChild<QLineEdit *>("converterDecimal");
-            auto *hex = dialog->findChild<QLineEdit *>("converterHex");
-            auto *width = dialog->findChild<QComboBox *>("converterByteWidth");
-            auto *order = dialog->findChild<QComboBox *>("converterByteOrder");
-            auto *output = dialog->findChild<QLineEdit *>("converterCanBytes");
-            auto *copy = dialog->findChild<QPushButton *>("converterCopyBytes");
-
-            QVERIFY(!copy->isEnabled());
-            QTest::keyClicks(decimal, "1500");
-            QCOMPARE(hex->text(), QString("5DC"));
-            QCOMPARE(output->text(), QString("05 DC"));
-            order->setCurrentIndex(1);
-            QCOMPARE(output->text(), QString("DC 05"));
-            copy->click();
-            QCOMPARE(QApplication::clipboard()->text(), QString("DC 05"));
-
-            width->setCurrentIndex(width->findData(1));
-            QVERIFY(!copy->isEnabled());
-            QVERIFY(output->text().isEmpty());
-            width->setCurrentIndex(width->findData(4));
-            QCOMPARE(output->text(), QString("DC 05 00 00"));
-
-            hex->selectAll();
-            QTest::keyClicks(hex, "0xFF");
-            QCOMPARE(decimal->text(), QString("255"));
-            QCOMPARE(output->text(), QString("FF 00 00 00"));
-            width->setCurrentIndex(width->findData(0));
-            hex->selectAll();
-            QTest::keyClicks(hex, "12 34");
-            QCOMPARE(decimal->text(), QString("4660"));
-            QCOMPARE(output->text(), QString("34 12"));
-            hex->selectAll();
-            QTest::keyClicks(hex, "100000000000000");
-            QCOMPARE(decimal->text(), QString("72057594037927936"));
-            QVERIFY(!copy->isEnabled());
-            hex->selectAll();
-            QTest::keyClicks(hex, "A B");
-            QVERIFY(decimal->text().isEmpty());
-            QVERIFY(output->text().isEmpty());
+            sent.append({id, payload});
+            return QString{};
         });
-        tool->click();
+        QSignalSpy state(&client, &CanopenClient::nodeStateChanged);
+        QSignalSpy read(&client, &CanopenClient::readFinished);
+        using State = CanopenClient::NodeState;
+        QVERIFY(client.start(0x10, 100));
+        QCOMPARE(state.takeFirst().at(0).value<State>(), State::Waiting);
+        QVERIFY(sent.isEmpty());
+        client.receiveFrame(0x711, QByteArray::fromHex("05"));
+        client.receiveFrame(0x710, QByteArray::fromHex("ff"));
+        QVERIFY(state.isEmpty());
+        client.receiveFrame(0x710, QByteArray::fromHex("00"));
+        QCOMPARE(state.takeFirst().at(0).value<State>(), State::BootUp);
+        client.receiveFrame(0x710, QByteArray::fromHex("7f"));
+        QCOMPARE(state.takeFirst().at(0).value<State>(), State::PreOperational);
+
+        QVERIFY(client.readObject(0x1000, 0));
+        QVERIFY(!client.readObject(0x1001, 0));
+        QCOMPARE(sent.size(), 1);
+        QCOMPARE(sent.first().first, quint16(0x610));
+        QCOMPARE(sent.first().second, QByteArray::fromHex("4000100000000000"));
+        client.receiveFrame(0x591, QByteArray::fromHex("4300100078563412"));
+        client.receiveFrame(0x590, QByteArray::fromHex("4301100078563412"));
+        QVERIFY(read.isEmpty());
+        client.receiveFrame(0x590, QByteArray::fromHex("4300100078563412"));
+        QCOMPARE(read.size(), 1);
+        QCOMPARE(read.first().at(0).toByteArray(), QByteArray::fromHex("78563412"));
+        QVERIFY(read.first().at(1).toString().isEmpty());
+
+        QTRY_COMPARE_WITH_TIMEOUT(state.size(), 1, 1000);
+        QCOMPARE(state.takeFirst().at(0).value<State>(), State::TimedOut);
+        client.receiveFrame(0x710, QByteArray::fromHex("05"));
+        QCOMPARE(state.takeFirst().at(0).value<State>(), State::Operational);
     }
-    void consoleCanReceiveIdsValidateMixedBaseLists()
+    void canopenSdoReportsAbortTimeoutAndDisconnect()
     {
-        QSettings settings;
-        const QString legacyKey = QStringLiteral("console/can/id");
-        settings.setValue(legacyKey, "100");
-        const auto cleanup = qScopeGuard([&] { settings.remove(legacyKey); });
-        CanPanel panel(nullptr, CanPanel::Role::Console);
-        auto *ids = panel.findChild<QLineEdit *>("canId");
-        auto *status = panel.findChild<QLabel *>("canReceiveIdStatus");
-        auto *connectButton = panel.findChild<QPushButton *>("primaryButton");
-        QCOMPARE(ids->text(), QString("0x064")); // 原来的十进制 100 保持相同 ID。
+        QString sendError;
+        CanopenClient client([&](quint16, const QByteArray &) { return sendError; });
+        QSignalSpy read(&client, &CanopenClient::readFinished);
+        QVERIFY(client.start(0x10));
+        QVERIFY(client.readObject(0x1003, 0));
+        client.receiveFrame(0x590, QByteArray::fromHex("8003100000000206"));
+        QCOMPARE(read.size(), 1);
+        QVERIFY(read.takeFirst().at(1).toString().contains("0x06020000"));
 
-        ids->setText("000, 0x650 651，0x7fF, 2047");
-        QCOMPARE(status->text(), QString("筛选 4 个接收 ID"));
-        QVERIFY(connectButton->isEnabled());
-        for (const auto &invalid : {"651, G52", "0x", "2048", "0x800", "7FF", "+20", ","})
-        {
-            ids->setText(invalid);
-            QVERIFY(!connectButton->isEnabled());
-        }
-        ids->clear();
-        QCOMPARE(status->text(), QString("接收所有标准数据帧"));
-        QVERIFY(connectButton->isEnabled());
+        sendError = QStringLiteral("test send error");
+        QVERIFY(client.readObject(0x1000, 0));
+        QCOMPARE(read.size(), 1);
+        QVERIFY(read.takeFirst().at(1).toString().contains(sendError));
+        sendError.clear();
 
-        settings.setValue("console/can/receiveIds", "651, 7FF");
-        const auto listCleanup = qScopeGuard([&] { settings.remove("console/can/receiveIds"); });
-        CanPanel migrated(nullptr, CanPanel::Role::Console);
-        QCOMPARE(migrated.findChild<QLineEdit *>("canId")->text(), QString("0x651, 0x7FF"));
-
-#ifdef Q_OS_LINUX
-        QStringList many;
-        for (int i = 0; i < 512; ++i)
-            many << QString::number(i);
-        ids->setText(many.join(' '));
-        QCOMPARE(status->text(), QString("筛选 512 个接收 ID"));
-        QVERIFY(connectButton->isEnabled());
-        many << QStringLiteral("512");
-        ids->setText(many.join(' '));
-        QVERIFY(!connectButton->isEnabled());
-#endif
+        QVERIFY(client.readObject(0x1000, 0));
+        QTRY_COMPARE_WITH_TIMEOUT(read.size(), 1, 2500);
+        QVERIFY(read.takeFirst().at(1).toString().contains(QStringLiteral("超时")));
+        QVERIFY(client.readObject(0x1000, 0));
+        client.stop();
+        QCOMPARE(read.size(), 1);
+        QVERIFY(read.takeFirst().at(1).toString().contains(QStringLiteral("断开")));
+        QVERIFY(!client.readObject(0x1000, 0));
+        QVERIFY(client.start(0x11));
+        QVERIFY(client.readObject(0x1000, 0));
+        client.receiveFrame(0x591, QByteArray::fromHex("4300100000000000"));
+        QCOMPARE(read.size(), 1);
+        QVERIFY(read.takeFirst().at(1).toString().isEmpty());
     }
-    void canReceptionReachesPlotStatusAndArchive()
+    void canopenWritesSdoAndReadsBack()
+    {
+        QList<QPair<quint16, QByteArray>> sent;
+        CanopenClient client([&](quint16 id, const QByteArray &data)
+        {
+            sent.append({id, data});
+            return QString{};
+        });
+        QSignalSpy writes(&client, &CanopenClient::writeFinished);
+        QSignalSpy reads(&client, &CanopenClient::readFinished);
+        QVERIFY(client.start(0x10));
+        QVERIFY(!client.writeObject(0x1017, 0, {}));
+        QVERIFY(!client.writeObject(0x1017, 0, QByteArray(5, char(0))));
+        QVERIFY(sent.isEmpty());
+        QVERIFY(client.writeObject(0x1017, 0, QByteArray::fromHex("F401")));
+        QCOMPARE(sent.size(), 1);
+        QCOMPARE(sent.first().first, quint16(0x610));
+        QCOMPARE(sent.first().second, QByteArray::fromHex("2B171000F4010000"));
+        QVERIFY(!client.readObject(0x1017, 0));
+        client.receiveFrame(0x591, QByteArray::fromHex("6017100000000000"));
+        client.receiveFrame(0x590, QByteArray::fromHex("6017100100000000"));
+        client.receiveFrame(0x590, QByteArray::fromHex("4B171000E8030000"));
+        QVERIFY(writes.isEmpty());
+        client.receiveFrame(0x590, QByteArray::fromHex("6017100000000000"));
+        QCOMPARE(writes.size(), 1);
+        QVERIFY(writes.takeFirst().first().toString().isEmpty());
+
+        QVERIFY(client.readObject(0x1017, 0));
+        client.receiveFrame(0x590, QByteArray::fromHex("6017100000000000"));
+        QVERIFY(reads.isEmpty());
+        const auto storedPeriod = sent.first().second.mid(4, 2);
+        client.receiveFrame(0x590, QByteArray::fromHex("4B171000") + storedPeriod + QByteArray(2, char(0)));
+        QCOMPARE(reads.size(), 1);
+        QCOMPARE(reads.takeFirst().first().toByteArray(), QByteArray::fromHex("F401"));
+
+        QVERIFY(client.writeObject(0x1001, 0, QByteArray::fromHex("01")));
+        QCOMPARE(sent.last().second, QByteArray::fromHex("2F01100001000000"));
+        client.receiveFrame(0x590, QByteArray::fromHex("8001100002000106"));
+        QCOMPARE(writes.size(), 1);
+        const auto rejected = writes.takeFirst().first().toString();
+        QVERIFY(rejected.contains(QStringLiteral("0x06010002")));
+        QVERIFY(rejected.contains(QStringLiteral("对象只读")));
+
+        QVERIFY(client.writeObject(0x2000, 0, QByteArray::fromHex("112233")));
+        QCOMPARE(sent.last().second, QByteArray::fromHex("2700200011223300"));
+        QTRY_COMPARE_WITH_TIMEOUT(writes.size(), 1, 2500);
+        QVERIFY(writes.takeFirst().first().toString().contains(QStringLiteral("超时")));
+        QVERIFY(client.writeObject(0x2000, 0, QByteArray::fromHex("11223344")));
+        QCOMPARE(sent.last().second, QByteArray::fromHex("2300200011223344"));
+        client.receiveFrame(0x710, QByteArray::fromHex("00"));
+        QCOMPARE(writes.size(), 1);
+        QVERIFY(writes.takeFirst().first().toString().contains(QStringLiteral("结果未知")));
+        QVERIFY(client.canReadSdo());
+    }
+    void canopenDictionaryLoadsEdsAndDecodesTypes()
+    {
+        CanopenObjectDictionary dictionary;
+        QVERIFY(dictionary.find(0x1000, 0)->readable());
+        QVERIFY(!dictionary.find(0x1000, 0)->writable());
+        QCOMPARE(dictionary.find(0x1017, 0)->formatValue(500, 16), QStringLiteral("500"));
+        QString error;
+        const QByteArray eds = "\xEF\xBB\xBF[2000]\r\nParameterName=Measurements\r\n"
+                               "ObjectType=0x9\r\n[2000sub01]\r\nParameterName=Floating reading\r\n"
+                               "DataType=0x0008 ; REAL32\r\nAccessType=RO\r\n"
+                               "[2000SUB02]\r\nParameterName=Signed reading\r\n"
+                               "DataType=0x0003\r\nAccessType=rw\r\n"
+                               "[2001]\r\nParameterName=Switch\r\nDataType=0x0001\r\nAccessType=wo\r\n";
+        QVERIFY(dictionary.loadEds(eds, error));
+        const auto *floating = dictionary.find(0x2000, 1);
+        const auto *signedValue = dictionary.find(0x2000, 2);
+        const auto *switchValue = dictionary.find(0x2001, 0);
+        QVERIFY(floating && signedValue && switchValue);
+        QCOMPARE(floating->typeName(), QStringLiteral("REAL32"));
+        QCOMPARE(floating->formatValue(0x3FC00000, 32), QStringLiteral("1.5"));
+        QCOMPARE(floating->parseValue(QStringLiteral("1.5"), 32).value_or(0), quint64(0x3FC00000));
+        QVERIFY(!floating->parseValue(QStringLiteral("nan"), 32));
+        QVERIFY(floating->formatValue(0x3FC0, 16).isEmpty());
+        QVERIFY(!floating->writable());
+        QCOMPARE(signedValue->formatValue(0xFFFE, 16), QStringLiteral("-2"));
+        QCOMPARE(signedValue->parseValue(QStringLiteral("-2"), 16).value_or(0), quint64(0xFFFE));
+        QVERIFY(!signedValue->parseValue(QStringLiteral("32768"), 16));
+        QVERIFY(signedValue->writable());
+        QVERIFY(!switchValue->readable());
+        QVERIFY(switchValue->writable());
+        QCOMPARE(switchValue->formatValue(1, 1), QStringLiteral("true"));
+        QCOMPARE(switchValue->parseValue(QStringLiteral("true"), 1).value_or(0), quint64(1));
+        QVERIFY(!switchValue->parseValue(QStringLiteral("2"), 1));
+        QCOMPARE(switchValue->formatValue(0, 8), QStringLiteral("false"));
+        QVERIFY(!dictionary.loadEds("[DeviceInfo]\nProductName=Example", error));
+        QVERIFY(!error.isEmpty());
+        QVERIFY(dictionary.find(0x2000, 1));
+        QVERIFY(dictionary.find(0x1017, 0));
+    }
+    void canopenDiscoversNodesAndRetargetsSdo()
+    {
+        QList<quint16> sent;
+        CanopenClient client([&](quint16 id, const QByteArray &)
+        {
+            sent.append(id);
+            return QString{};
+        });
+        using State = CanopenClient::NodeState;
+        QVERIFY(client.start(0x10, 300));
+        client.receiveFrame(0x700, QByteArray::fromHex("05"));
+        client.receiveFrame(0x702, QByteArray::fromHex("ff"));
+        client.receiveFrame(0x703, QByteArray::fromHex("0500"));
+        QVERIFY(client.nodes().isEmpty());
+        client.receiveFrame(0x701, QByteArray::fromHex("00"));
+        client.receiveFrame(0x77F, QByteArray::fromHex("7f"));
+        QCOMPARE(client.nodes().size(), 2);
+        QCOMPARE(client.nodes().value(1).state, State::BootUp);
+        QCOMPARE(client.nodes().value(127).state, State::PreOperational);
+        QVERIFY(client.nodes().value(127).lastHeartbeat.isValid());
+        QCOMPARE(client.nodeState(), State::Waiting);
+        QVERIFY(sent.isEmpty());
+
+        QVERIFY(client.selectNode(127));
+        QCOMPARE(client.nodeState(), State::PreOperational);
+        QVERIFY(client.readObject(0x1000, 0));
+        QCOMPARE(sent.takeFirst(), quint16(0x67F));
+        QVERIFY(!client.selectNode(1));
+        client.receiveFrame(0x590, QByteArray::fromHex("4300100000000000"));
+        QVERIFY(!client.canReadSdo());
+        client.receiveFrame(0x5FF, QByteArray::fromHex("4300100000000000"));
+        QVERIFY(client.canReadSdo());
+        QTRY_COMPARE_WITH_TIMEOUT(client.nodes().value(1).state, State::TimedOut, 1000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.nodeState(), State::TimedOut, 1000);
+        client.receiveFrame(0x77F, QByteArray::fromHex("05"));
+        QCOMPARE(client.nodeState(), State::Operational);
+        QCOMPARE(client.nodes().value(1).state, State::TimedOut);
+        client.stop();
+        QVERIFY(client.nodes().isEmpty());
+    }
+    void canopenSendsNmtAndWaitsForTargetState()
+    {
+        QList<QPair<quint16, QByteArray>> sent;
+        QString sendError;
+        CanopenClient client([&](quint16 id, const QByteArray &payload)
+        {
+            sent.append({id, payload});
+            return sendError;
+        });
+        using Command = CanopenClient::NmtCommand;
+        using State = CanopenClient::NodeState;
+        QSignalSpy feedback(&client, &CanopenClient::nmtFeedback);
+        QVERIFY(!client.sendNmt(Command::Start).isEmpty());
+        QVERIFY(client.start(0x10));
+        client.receiveFrame(0x710, QByteArray::fromHex("7f"));
+        const auto verifyCommand = [&](Command command, const char *wire, const char *response)
+        {
+            QVERIFY(client.sendNmt(command).isEmpty());
+            QCOMPARE(sent.size(), 1);
+            QCOMPARE(sent.first().first, quint16(0));
+            QCOMPARE(sent.takeFirst().second, QByteArray::fromHex(wire));
+            QCOMPARE(feedback.size(), 1);
+            QVERIFY(feedback.takeFirst().at(0).toString().contains(QStringLiteral("节点 0x10，等待")));
+            QVERIFY(!client.canReadSdo());
+            QVERIFY(!client.sendNmt(command).isEmpty());
+            QVERIFY(!client.selectNode(0x11));
+            client.receiveFrame(0x711, QByteArray::fromHex(response));
+            QVERIFY(feedback.isEmpty());
+            client.receiveFrame(0x710, QByteArray::fromHex(response));
+            QCOMPARE(feedback.size(), 1);
+            QVERIFY(feedback.takeFirst().at(0).toString().contains(QStringLiteral("已确认")));
+            QVERIFY(client.canReadSdo());
+        };
+        verifyCommand(Command::Start, "0110", "05");
+        QCOMPARE(client.nodeState(), State::Operational);
+        verifyCommand(Command::Stop, "0210", "04");
+        verifyCommand(Command::PreOperational, "8010", "7f");
+        verifyCommand(Command::ResetNode, "8110", "00");
+        verifyCommand(Command::ResetCommunication, "8210", "00");
+        sendError = QStringLiteral("test error");
+        QCOMPARE(client.sendNmt(Command::Start), sendError);
+        QVERIFY(feedback.isEmpty());
+        QVERIFY(client.canReadSdo());
+        sendError.clear();
+        QVERIFY(client.sendNmt(Command::Start).isEmpty());
+        QTRY_COMPARE_WITH_TIMEOUT(feedback.size(), 2, 4500);
+        QVERIFY(feedback.constLast().at(0).toString().contains(QStringLiteral("超时")));
+        QVERIFY(client.canReadSdo());
+    }
+    void canopenKeepsBoundedEmcyHistoryAcrossConnections()
+    {
+        CanopenClient client([](quint16, const QByteArray &) { return QString{}; });
+        QVERIFY(client.start(0x10));
+        client.receiveFrame(0x080, QByteArray::fromHex("3081112233445566"));
+        client.receiveFrame(0x091, QByteArray::fromHex("308111"));
+        QVERIFY(client.emergencies().isEmpty());
+        client.receiveFrame(0x091, QByteArray::fromHex("3081112233445566"));
+        QCOMPARE(client.emergencies().size(), 1);
+        const auto first = client.emergencies().first();
+        QCOMPARE(first.nodeId, quint8(17));
+        QCOMPARE(first.code, quint16(0x8130));
+        QCOMPARE(first.errorRegister, quint8(0x11));
+        QCOMPARE(first.manufacturerData, QByteArray::fromHex("2233445566"));
+        QVERIFY(first.receivedAt.isValid());
+        for (int i = 0; i < 500; ++i)
+            client.receiveFrame(0x090, QByteArray::fromHex("0000000000000000"));
+        QCOMPARE(client.emergencies().size(), 500);
+        QCOMPARE(client.emergencies().first().code, quint16(0));
+        client.stop();
+        QCOMPARE(client.emergencies().size(), 500);
+        client.clearEmergencies();
+        QVERIFY(client.emergencies().isEmpty());
+    }
+    void canopenDiagnosticsShowsNodeHeartbeat()
     {
         MainWindow window;
-        QVERIFY(!window.findChild<QComboBox *>("transportSelector"));
-        QVERIFY(!window.findChild<SerialPanel *>("sensorUartPanel"));
-        auto *can = window.findChild<CanPanel *>("sensorCanPanel");
-        auto *consoleCan = window.findChild<CanPanel *>("consoleCanPanel");
-        auto *wave = window.findChild<WavePanel *>();
-        auto *status = window.findChild<StatusPanel *>();
-        QVERIFY(consoleCan);
-        auto *interface = can->findChild<QLineEdit *>("canInterface");
-#ifdef Q_OS_LINUX
-        QCOMPARE(interface->text(), QString("can0"));
-        interface->setText("invalid/name");
-        QCOMPARE(can->findChild<QLabel *>("canInterfaceState")->text(), QString("接口名无效"));
-        interface->setText("can0");
-#else
-        QCOMPARE(interface->text(), QString("usb0"));
-#endif
-        QCOMPARE(can->findChild<QLineEdit *>("canId")->text(), QString("0x100"));
-        auto *canCommands = window.findChild<CanCommandBar *>();
-        auto *send = canCommands->findChild<QPushButton *>("canSendButton");
-        canCommands->findChild<QLineEdit *>("canCommandNumber")->setText("0x01");
-        QVERIFY(!wave->isRecording());
-        consoleCan->connectionChanged(true);
-        QVERIFY(send->isEnabled());
-        QVERIFY(!wave->isRecording());
-        consoleCan->frameReceived(0x651, QByteArray::fromHex("0000003e0000803e"));
-        consoleCan->frameReceived(0x7FF, QByteArray::fromHex("aabb"));
-        QCOMPARE(wave->sampleCount(), 0);
-        auto *log = window.findChild<LogPanel *>()->findChild<QPlainTextEdit *>();
-        QTRY_VERIFY(log->toPlainText().contains("[CAN] 0x651 [8]"));
-        QVERIFY(log->toPlainText().contains("[CAN] 0x7FF [2] AA BB"));
-
-        can->connectionChanged(true);
-        auto *traffic = can->findChild<QLabel *>("canTraffic");
-        auto *lastReceive = can->findChild<QLabel *>("canLastReceive");
-        QCOMPARE(traffic->text(), QString("0 帧 · 0 B"));
-        QCOMPARE(lastReceive->text(), QString("--"));
-        QVERIFY(wave->isRecording());
-        can->frameReceived(0x7FE, QByteArray::fromHex("0000003e0000803e"));
-        QCOMPARE(wave->sampleCount(), 0);
-        can->frameReceived(0x100, QByteArray::fromHex("0000003e0000803e"));
-        QCOMPARE(wave->sampleCount(), 1);
-        auto *quality = wave->findChild<QCustomPlot *>("qualityPlot");
-        QCOMPARE(quality->graph(0)->data()->constBegin()->value, 25.0);
-        QCOMPARE(quality->graph(1)->data()->constBegin()->value, 12.5);
-        QVERIFY(hasText(status, QString("25.0 %")));
-        QVERIFY(hasText(status, QString("12.5 %")));
-        QVERIFY(hasText(status, QString("暂无电机数据")));
-        QCOMPARE(status->findChild<QLabel *>("actuatorStateValue")->text(), QString("暂无数据"));
-        QTRY_COMPARE(traffic->text(), QString("2 帧 · 16 B")); // 注入信号绕过设备接收过滤。
-        QVERIFY(QTime::fromString(lastReceive->text(), "HH:mm:ss.zzz").isValid());
-        can->frameReceived(0x101, QByteArray::fromHex("00000c4300001643"));
-        can->frameReceived(0x100, QByteArray::fromHex("0000803e0000003e"));
-        can->frameReceived(0x102, QByteArray::fromHex("00002a4202"));
-        QCOMPARE(wave->sampleCount(), 4);
-        QVERIFY(hasText(status, QString("140 rpm")));
-        QVERIFY(hasText(status, QString("150 rpm")));
-        QVERIFY(hasText(status, QString("18.8 %")));
-        QCOMPARE(status->findChild<QLabel *>("actuatorPositionValue")->text(), QString("42.5 %"));
-        QCOMPARE(quality->graph(0)->dataCount(), 2);
-        auto *speedPlot = wave->findChild<QCustomPlot *>("speedPlot");
-        QCOMPARE(speedPlot->graph(0)->dataCount(), 1);
-        QCOMPARE(speedPlot->graph(0)->data()->constBegin()->value, 140.0);
-
-        // 注入的是连接信号，底层套接字还没打开。失败时日志说明原因，不能记为已排队。
-        const auto previousSendId = QSettings().value("command/canSendIdText");
-        canCommands->findChild<QLineEdit *>("canSendId")->setText("0x7A1");
-        auto *canData = canCommands->findChild<QLineEdit *>("canCommandParameters");
-        canData->setText("00 01");
-        canCommands->findChild<QPushButton *>("canSendButton")->click();
-        QCOMPARE(canData->text(), QString("00 01"));
-        QTRY_VERIFY(log->toPlainText().contains("CAN 0x7A1 发送失败"));
-        QCOMPARE(QSettings().value("command/canSendIdText"), previousSendId);
-        const auto beforeDisconnect = wave->sessionEvents();
-        QVERIFY(std::none_of(beforeDisconnect.begin(), beforeDisconnect.end(), [](const auto &event)
-        { return event.type == "command"; }));
-
-        can->connectionChanged(false);
-        QVERIFY(!wave->isRecording());
-        const auto events = wave->sessionEvents();
-        QVERIFY(std::any_of(events.begin(), events.end(), [](const auto &event)
-        { return event.type == "disconnect" && event.message.contains("CAN"); }));
-        SampleArchive archive;
-        QVERIFY(archive.open(wave->bufferFileName()));
-        QCOMPARE(archive.count(), 4);
-        QVector<double> values;
-        double time = 0;
-        QVERIFY(archive.nearestSample(0, time, values));
-        QCOMPARE(values.size(), sampleChannelCount);
-        QCOMPARE(values[0], 25.0);
-        QCOMPARE(values[1], 12.5);
-        QVERIFY(std::all_of(values.begin() + 2, values.end(),
-                            [](double value) { return qIsNaN(value); }));
-        QVector<double> recordedSpeeds;
-        QVERIFY(archive.forEachSample([&](double, const double *row)
-        {
-            if (qIsFinite(row[2]))
-                recordedSpeeds.append(row[2]);
-            return true;
-        }));
-        QCOMPARE(recordedSpeeds, QVector<double>({140.0}));
-        can->connectionChanged(true);
-        QCOMPARE(traffic->text(), QString("0 帧 · 0 B"));
-        QCOMPARE(lastReceive->text(), QString("--"));
-        can->connectionChanged(false);
-        QVERIFY(send->isEnabled());
-        can->connectionChanged(true);
-        consoleCan->connectionChanged(false);
-        QVERIFY(!send->isEnabled());
-        QVERIFY(wave->isRecording());
-        can->connectionChanged(false);
-    }
-    void canIdDialogValidatesAndPersistsMappings()
-    {
-        QSettings settings;
-        const QStringList keys{"can/id", "can/speedId", "can/actuatorId",
-                               "console/can/receiveIdText", "command/canSendIdText"};
-        const auto cleanup = qScopeGuard([&]
-        {
-            for (const auto &key : keys)
-                settings.remove(key);
-        });
-        MainWindow window;
-        auto *action = window.findChild<QAction *>("configureCanIdsAction");
+        auto *action = window.findChild<QAction *>("canopenDiagnosticsAction");
         QVERIFY(action);
-        QTimer::singleShot(0, &window, [&]
-        {
-            auto *dialog = window.findChild<QDialog *>("canIdConfigurationDialog");
-            QVERIFY(dialog);
-            const auto close = qScopeGuard([&]
-            {
-                if (dialog->isVisible())
-                    dialog->reject();
-            });
-            auto *quality = dialog->findChild<QLineEdit *>("canQualityId");
-            auto *speed = dialog->findChild<QLineEdit *>("canSpeedId");
-            auto *actuator = dialog->findChild<QLineEdit *>("canActuatorId");
-            auto *tx = dialog->findChild<QLineEdit *>("canShellTxId");
-            auto *rx = dialog->findChild<QLineEdit *>("canShellRxIds");
-            auto *box = dialog->findChild<QDialogButtonBox *>();
-            QCOMPARE(quality->text(), QString("0x100"));
-            QCOMPARE(speed->text(), QString("0x101"));
-            QCOMPARE(actuator->text(), QString("0x102"));
-            QCOMPARE(tx->text(), QString("0x401"));
-            QCOMPARE(rx->text(), QString("0x402"));
-            quality->setText("257");
-            box->button(QDialogButtonBox::Save)->click();
-            QVERIFY(dialog->isVisible());
-            quality->setText("300");
-            speed->setText("0x12D");
-            actuator->setText("0x12E");
-            tx->setText("0x650");
-            rx->setText("0x651, 1620");
-            box->button(QDialogButtonBox::Save)->click();
-            QVERIFY(!dialog->isVisible());
-        });
         action->trigger();
-        auto *sensor = window.findChild<CanPanel *>("sensorCanPanel");
-        QCOMPARE(sensor->sensorFrameIndex(300).value_or(-1), 0);
-        QCOMPARE(sensor->sensorFrameIndex(301).value_or(-1), 1);
-        CanPanel restored;
-        QCOMPARE(restored.sensorFrameIndex(302).value_or(-1), 2);
-        QCOMPARE(settings.value("console/can/receiveIdText").toString(), QString("0x651, 1620"));
-        QCOMPARE(settings.value("command/canSendIdText").toString(), QString("0x650"));
+        auto *tabs = window.findChild<QTabBar *>("consoleTabs");
+        QCOMPARE(tabs->tabText(tabs->currentIndex()), QStringLiteral("CANopen"));
+        auto *page = window.findChild<QWidget *>("canopenConsolePage");
+        QVERIFY(page);
+        QVERIFY(!page->isHidden());
+        QVERIFY(!window.findChild<CanPanel *>("consoleCanPanel"));
+        QVERIFY(!window.findChild<QLineEdit *>("canCommandNumber"));
+        auto *config = window.findChild<QTabWidget *>("communicationConfigTabs");
+        QVERIFY(config);
+        QCOMPARE(config->tabText(0), QStringLiteral("CAN 配置"));
+        auto *bus = window.findChild<CanPanel *>("canConfigPanel");
+        QCOMPARE(window.findChildren<CanPanel *>().size(), 1);
+        QVERIFY(!page->findChild<QLineEdit *>("canInterface"));
+        auto *state = page->findChild<QLabel *>("canopenNodeState");
+        auto *read = page->findChild<QPushButton *>("canopenRead");
+        auto *nodeInput = page->findChild<QSpinBox *>("canopenTargetNode");
+        QVERIFY(bus && state && read);
+        QVERIFY(nodeInput);
+        QCOMPARE(nodeInput->text(), QStringLiteral("0x10"));
+        auto *nodeEditor = nodeInput->findChild<QLineEdit *>();
+        QVERIFY(nodeEditor);
+        nodeEditor->setText(QStringLiteral("0x0a"));
+        nodeInput->interpretText();
+        QCOMPARE(nodeInput->value(), 10);
+        QCOMPARE(nodeInput->text(), QStringLiteral("0x0A"));
+        nodeInput->setValue(0x10);
+        auto *scan = page->findChild<QPushButton *>("canopenReadPdo");
+        QVERIFY(scan && !scan->isEnabled());
+        auto *scanRpdo = page->findChild<QPushButton *>("canopenReadRpdo");
+        auto *sync = page->findChild<QPushButton *>("canopenSendSync");
+        auto *sendRpdo = page->findChild<QPushButton *>("canopenSendRpdo");
+        QVERIFY(scanRpdo && sync && sendRpdo);
+        QVERIFY(!scanRpdo->isEnabled());
+        QVERIFY(!sync->isEnabled());
+        auto *nmt = page->findChild<QPushButton *>("canopenSendNmt");
+        auto *nodes = page->findChild<QTableWidget *>("canopenNodes");
+        auto *emcy = page->findChild<QTableWidget *>("canopenEmcyHistory");
+        QVERIFY(nmt && nodes && emcy);
+        QVERIFY(!nmt->isEnabled());
+        auto *pdoTable = page->findChild<QTableWidget *>("canopenPdoTable");
+        auto *pdoType = page->findChild<QComboBox *>("canopenTpdoFieldType");
+        QVERIFY(pdoTable && pdoType);
+        QCOMPARE(pdoTable->horizontalHeaderItem(4)->text(), QStringLiteral("类型"));
+        QVERIFY(!pdoType->isEnabled());
+        QVERIFY(!bus->findChild<QComboBox *>("canProtocol"));
+        QVERIFY(!read->isEnabled());
+        auto *wave = window.findChild<WavePanel *>();
+        QVERIFY(!wave->isRecording());
+        bus->connectionChanged(true);
+        QCOMPARE(tabs->tabText(tabs->currentIndex()), QStringLiteral("CANopen · 在线"));
+        bus->frameReceived(0x710, QByteArray::fromHex("05"));
+        QVERIFY(!wave->isRecording());
+        QCOMPARE(wave->sampleCount(), 0);
+        QCOMPARE(state->text(), QStringLiteral("在线 · 运行"));
+        QVERIFY(read->isEnabled());
+        QVERIFY(scan->isEnabled());
+        QVERIFY(scanRpdo->isEnabled());
+        QVERIFY(sync->isEnabled());
+        QVERIFY(!sendRpdo->isEnabled());
+        QVERIFY(nmt->isEnabled());
+        auto *search = page->findChild<QLineEdit *>("canopenObjectSearch");
+        auto *objects = page->findChild<QTreeWidget *>("canopenObjectTree");
+        auto *write = page->findChild<QPushButton *>("canopenWrite");
+        auto *writeData = page->findChild<QLineEdit *>("canopenSdoWriteData");
+        QVERIFY(search && objects && write && writeData);
+        QVERIFY(!write->isEnabled());
+        QVERIFY(!writeData->isEnabled());
+        search->setText("1017:00");
+        QCOMPARE(objects->topLevelItemCount(), 1);
+        objects->setCurrentItem(objects->topLevelItem(0)->child(0));
+        QVERIFY(writeData->isEnabled());
+        writeData->setText("F4");
+        QVERIFY(!write->isEnabled());
+        writeData->setText("F4 01");
+        QVERIFY(write->isEnabled());
+        bus->frameReceived(0x711, QByteArray::fromHex("7f"));
+        QTRY_COMPARE(nodes->rowCount(), 2);
+        QCOMPARE(nodes->item(1, 0)->text(), QStringLiteral("0x11"));
+        QVERIFY(QMetaObject::invokeMethod(nodes, "cellClicked", Q_ARG(int, 1), Q_ARG(int, 0)));
+        QCOMPARE(nodeInput->value(), 0x11);
+        QCOMPARE(state->text(), QStringLiteral("在线 · 预运行"));
+        bus->frameReceived(0x091, QByteArray::fromHex("3081112233445566"));
+        QCOMPARE(emcy->rowCount(), 1);
+        QCOMPARE(emcy->item(0, 1)->text(), QStringLiteral("0x11"));
+        QCOMPARE(emcy->item(0, 2)->text(), QStringLiteral("0x8130"));
+        window.findChild<QAction *>("searchLogAction")->trigger();
+        QCOMPARE(tabs->tabText(tabs->currentIndex()), QStringLiteral("UART"));
+        QVERIFY(page->isHidden());
+        action->trigger();
+        QCOMPARE(state->text(), QStringLiteral("在线 · 预运行"));
+        bus->connectionChanged(false);
+        QCOMPARE(state->text(), QStringLiteral("请在 CAN 配置中连接"));
+        QVERIFY(!read->isEnabled());
+        QVERIFY(!scan->isEnabled());
+        QVERIFY(!scanRpdo->isEnabled());
+        QVERIFY(!sync->isEnabled());
+        QVERIFY(!nmt->isEnabled());
+        QCOMPARE(nodes->rowCount(), 0);
+        QCOMPARE(emcy->rowCount(), 1);
+    }
+    void canopenReadsPdoMappingsAndExtractsMappedBits()
+    {
+        QList<QByteArray> requests;
+        QByteArray nmtRequest;
+        CanopenClient client([&](quint16 id, const QByteArray &data)
+        {
+            if (id == 0)
+            {
+                nmtRequest = data;
+                return QString{};
+            }
+            if (id != 0x610)
+                return QStringLiteral("Unexpected CAN ID");
+            requests.append(data);
+            return QString{};
+        });
+        QSignalSpy changed(&client, &CanopenClient::pdoMappingsChanged);
+        QVERIFY(client.start(0x10));
+        QVERIFY(client.readPdoMappings());
+        QVERIFY(!client.canReadSdo());
+        QVERIFY(!client.readObject(0x1000, 0));
+        QCOMPARE(requests.takeFirst(), QByteArray::fromHex("4000180100000000"));
+        client.receiveFrame(0x590, QByteArray::fromHex("4300180195000040"));
+        QCOMPARE(requests.takeFirst(), QByteArray::fromHex("40001A0000000000"));
+        client.receiveFrame(0x590, QByteArray::fromHex("4F001A0002000000"));
+        QCOMPARE(requests.takeFirst(), QByteArray::fromHex("40001A0100000000"));
+        client.receiveFrame(0x590, QByteArray::fromHex("43001A0103010120"));
+        QCOMPARE(requests.takeFirst(), QByteArray::fromHex("40001A0200000000"));
+        client.receiveFrame(0x590, QByteArray::fromHex("43001A023D020120"));
+        QCOMPARE(requests.takeFirst(), QByteArray::fromHex("4000180200000000"));
+        client.receiveFrame(0x590, QByteArray::fromHex("4F001802FE000000"));
+        QCOMPARE(requests.takeFirst(), QByteArray::fromHex("4000180500000000"));
+        client.receiveFrame(0x590, QByteArray::fromHex("4B00180564000000"));
+        QCOMPARE(requests.takeFirst(), QByteArray::fromHex("4001180100000000"));
+        client.receiveFrame(0x590, QByteArray::fromHex("4301180190020080"));
+        for (quint16 index = 0x1802; index < 0x19FF; ++index)
+        {
+            QCOMPARE(requests.size(), 1);
+            auto missing = requests.takeFirst();
+            QCOMPARE(qFromLittleEndian<quint16>(missing.constData() + 1), index);
+            QCOMPARE(quint8(missing[3]), quint8(1));
+            missing[0] = char(0x80);
+            qToLittleEndian<quint32>(0x06020000, missing.data() + 4);
+            client.receiveFrame(0x590, missing);
+        }
+        QCOMPARE(requests.takeFirst(), QByteArray::fromHex("40FF190100000000"));
+        client.receiveFrame(0x590, QByteArray::fromHex("43FF190131040040"));
+        QCOMPARE(requests.takeFirst(), QByteArray::fromHex("40FF1B0000000000"));
+        client.receiveFrame(0x590, QByteArray::fromHex("4FFF1B0001000000"));
+        QCOMPARE(requests.takeFirst(), QByteArray::fromHex("40FF1B0100000000"));
+        client.receiveFrame(0x590, QByteArray::fromHex("43FF1B0110000220"));
+        QCOMPARE(requests.takeFirst(), QByteArray::fromHex("40FF190200000000"));
+        client.receiveFrame(0x590, QByteArray::fromHex("4FFF1902FF000000"));
+        QCOMPARE(requests.takeFirst(), QByteArray::fromHex("40FF190500000000"));
+        client.receiveFrame(0x590, QByteArray::fromHex("80FF190511000906"));
+        QCOMPARE(changed.size(), 2);
+        QVERIFY(client.canReadSdo());
+        QVERIFY(!client.readingPdoMappings());
+        QVERIFY(requests.isEmpty());
+        QCOMPARE(client.pdos().keys(), (QList<int>{0, 1, 511}));
+
+        const auto &pdo = client.pdos().constFind(0).value();
+        QCOMPARE(pdo.cobId, quint16(0x095));
+        QCOMPARE(pdo.transmissionType.value_or(0), quint8(254));
+        QCOMPARE(pdo.eventTimerMs.value_or(0), quint16(100));
+        QCOMPARE(pdo.fields.size(), 2);
+        QCOMPARE(pdo.fields[0].index, quint16(0x2001));
+        QCOMPARE(pdo.fields[1].subindex, quint8(2));
+        QCOMPARE(pdo.fields[1].offset, 3);
+        QVERIFY(client.pdos()[1].fields.isEmpty());
+        QVERIFY(client.pdos()[1].status.contains(QStringLiteral("禁用")));
+        QVERIFY(client.sendNmt(CanopenClient::NmtCommand::Start).isEmpty());
+        QCOMPARE(nmtRequest, QByteArray::fromHex("0110"));
+        client.receiveFrame(0x710, QByteArray::fromHex("05"));
+        client.receiveFrame(0x095, QByteArray::fromHex("35"));
+        client.receiveFrame(0x191, QByteArray::fromHex("35A2000000000000"));
+        QCOMPARE(pdo.frameCount, quint64(0));
+        client.receiveFrame(0x095, QByteArray::fromHex("35A2000000000000"));
+        QCOMPARE(pdo.frameCount, quint64(1));
+        QVERIFY(client.emergencies().isEmpty());
+        QCOMPARE(pdo.rawValue(pdo.fields[0]), quint64(0x5));
+        QCOMPARE(pdo.rawValue(pdo.fields[1]), quint64(0x1446));
+        client.receiveFrame(0x431, QByteArray::fromHex("BC0A"));
+        const auto last = client.pdos().value(511);
+        QCOMPARE(last.frameCount, quint64(1));
+        QCOMPARE(last.rawValue(last.fields[0]), quint64(0xABC));
+        client.receiveFrame(0x090, QByteArray::fromHex("3081112233445566"));
+        QCOMPARE(client.emergencies().size(), 1);
+        client.receiveFrame(0x710, QByteArray::fromHex("00"));
+        QVERIFY(client.pdos().isEmpty());
+    }
+    void canopenRecordsBoundTpdoFieldsInOneSample()
+    {
+        const auto edsPath = m_dir.filePath("quality-test.eds");
+        QFile eds(edsPath);
+        QVERIFY(eds.open(QIODevice::WriteOnly));
+        const QByteArray description =
+            "[2000]\nParameterName=Impurity ratio\nDataType=0x0008\nAccessType=ro\n";
+        QCOMPARE(eds.write(description), description.size());
+        eds.close();
+
+        CanopenClient client([](quint16, const QByteArray &) { return QString{}; });
+        QVERIFY(client.start(0x10));
+        CanopenSdoPanel dictionary(&client, 0x10, nullptr);
+        auto *import = dictionary.findChild<QPushButton *>("canopenImportEds");
+        QVERIFY(import);
+        QTimer::singleShot(0, &dictionary, [&]
+        {
+            auto *modal = QApplication::activeModalWidget();
+            if (auto *picker = qobject_cast<QFileDialog *>(modal))
+            {
+                picker->selectFile(edsPath);
+                QMetaObject::invokeMethod(picker, "accept");
+            }
+            else if (modal)
+                modal->close();
+        });
+        import->click();
+        QVERIFY(dictionary.dictionary().find(0x2000, 0));
+        QVERIFY(!dictionary.dictionary().find(0x2001, 0));
+
+        WavePanel wave;
+        CanopenTpdoTypes types(&dictionary);
+        CanopenWaveBinding binding(&client, &types, &wave, 0x10, nullptr);
+        StatusPanel status;
+        status.setConnected(true);
+        connect(&binding, &CanopenWaveBinding::sampleReceived, &status, &StatusPanel::updateTelemetry);
+        connect(&binding, &CanopenWaveBinding::sourcesReset, &status, &StatusPanel::reset);
+        auto *edit = binding.findChild<QPushButton *>("canopenBindWave");
+        QVERIFY(edit);
+        QVERIFY(!edit->isEnabled());
+        QVERIFY(client.readPdoMappings(1));
+        client.receiveFrame(0x590, QByteArray::fromHex("4300180190010040"));
+        client.receiveFrame(0x590, QByteArray::fromHex("4F001A0002000000"));
+        client.receiveFrame(0x590, QByteArray::fromHex("43001A0120000020"));
+        client.receiveFrame(0x590, QByteArray::fromHex("43001A0220000120"));
+        client.receiveFrame(0x590, QByteArray::fromHex("4F001802FF000000"));
+        client.receiveFrame(0x590, QByteArray::fromHex("4B00180514000000"));
+        QVERIFY(edit->isEnabled());
+
+        constexpr quint16 real32 = 0x0008;
+        constexpr quint16 unsigned32 = 0x0007;
+        constexpr quint16 real64 = 0x0011;
+        const auto &pdo = client.pdos().constFind(0).value();
+        const auto impurity = pdo.fields[0];
+        const auto crush = pdo.fields[1];
+        const auto payload = QByteArray::fromHex("0000003D0000803C");
+        client.receiveFrame(0x190, payload);
+        QVERIFY(types.object(crush).formatValue(pdo.rawValue(crush), crush.bits).isEmpty());
+        QVERIFY(!types.setManualType(crush, real64));
+        QVERIFY(types.setManualType(crush, real32));
+        QCOMPARE(types.object(crush).formatValue(pdo.rawValue(crush), crush.bits), QStringLiteral("0.015625"));
+        QVERIFY(types.setManualType(impurity, unsigned32));
+        QCOMPARE(types.object(impurity).dataType, unsigned32);
+        QCOMPARE(dictionary.dictionary().find(impurity.index, impurity.subindex)->dataType, real32);
+        QVERIFY(types.setManualType(impurity, 0));
+        QCOMPARE(types.object(impurity).dataType, real32);
+        auto narrowCrush = crush;
+        narrowCrush.bits = 16;
+        QCOMPARE(types.manualType(narrowCrush), quint16(0));
+        dictionary.setTargetNode(0x11);
+        QCOMPARE(types.manualType(crush), quint16(0));
+        dictionary.setTargetNode(0x10);
+        QCOMPARE(types.manualType(crush), real32);
+
+        bool selectedBoth = false;
+        QTimer::singleShot(0, &binding, [&]
+        {
+            auto *dialog = binding.findChild<QDialog *>("canopenWaveBindingDialog");
+            if (!dialog)
+                return;
+            auto *crush = dialog->findChild<QComboBox *>("canopenWaveSource0");
+            auto *impurity = dialog->findChild<QComboBox *>("canopenWaveSource1");
+            const int crushChoice = crush ? crush->findText("0x2001:00", Qt::MatchContains) : -1;
+            const int impurityChoice = impurity ? impurity->findText("0x2000:00", Qt::MatchContains) : -1;
+            if (crushChoice < 0 || impurityChoice < 0)
+            {
+                dialog->reject();
+                return;
+            }
+            crush->setCurrentIndex(crushChoice);
+            impurity->setCurrentIndex(impurityChoice);
+            selectedBoth = true;
+            dialog->accept();
+        });
+        edit->click();
+        QVERIFY(selectedBoth);
+        client.receiveFrame(0x190, payload);
+        QVERIFY(hasText(&status, QStringLiteral("1.6 %")));
+        QVERIFY(hasText(&status, QStringLiteral("3.1 %")));
+        QCOMPARE(wave.sampleCount(), 0);
+        wave.startRecording();
+        QVERIFY(wave.isRecording());
+        QVERIFY(hasText(&status, QStringLiteral("3.1 %")));
+        QVERIFY(!edit->isEnabled());
+        client.receiveFrame(0x191, payload);
+        client.receiveFrame(0x190, payload.left(4));
+        QCOMPARE(wave.sampleCount(), 0);
+        client.receiveFrame(0x190, payload);
+        QCOMPARE(wave.sampleCount(), 1);
+        auto *plot = wave.findChild<QCustomPlot *>("qualityPlot");
+        QVERIFY(plot);
+        QCOMPARE(plot->graph(0)->dataCount(), 1);
+        QCOMPARE(plot->graph(1)->dataCount(), 1);
+        QVERIFY(wave.stopRecording());
+        const auto view = readSessionView(wave.bufferFileName(), 0, 10, std::make_shared<std::atomic_bool>(false));
+        QCOMPARE(view.points.size(), 1);
+        QCOMPARE(view.points.first().values[0], 1.5625);
+        QCOMPARE(view.points.first().values[1], 3.125);
+        QVERIFY(qIsNaN(view.points.first().values[2]));
+        client.receiveFrame(0x190, QByteArray::fromHex("0000403D0000003D"));
+        status.refreshFreshness();
+        QCOMPARE(wave.sampleCount(), 1);
+        QVERIFY(hasText(&status, QStringLiteral("4.7 %")));
+        QVERIFY(hasText(&status, QStringLiteral("3.6 %")));
+        client.stop();
+        QVERIFY(!hasText(&status, QStringLiteral("4.7 %")));
+        QVERIFY(!hasText(&status, QStringLiteral("3.6 %")));
+    }
+    void canopenStopsTpdoDiscoveryOnTimeout()
+    {
+        QList<QByteArray> requests;
+        CanopenClient client([&](quint16, const QByteArray &data)
+        {
+            requests.append(data);
+            return QString{};
+        });
+        QVERIFY(client.start(0x10));
+        QVERIFY(client.readPdoMappings());
+        client.receiveFrame(0x590, QByteArray::fromHex("4300180190010040"));
+        client.receiveFrame(0x590, QByteArray::fromHex("4F001A0001000000"));
+        client.receiveFrame(0x590, QByteArray::fromHex("43001A0110010220"));
+        client.receiveFrame(0x590, QByteArray::fromHex("4F00180201000000"));
+        client.receiveFrame(0x590, QByteArray::fromHex("8000180511000906"));
+        QCOMPARE(requests.constLast(), QByteArray::fromHex("4001180100000000"));
+        client.receiveFrame(0x190, QByteArray::fromHex("1234"));
+
+        QTRY_VERIFY_WITH_TIMEOUT(!client.readingPdoMappings(), 2000);
+        QVERIFY(client.canReadSdo());
+        QVERIFY(client.pdoReadError().contains(QStringLiteral("超时")));
+        QCOMPARE(client.pdos().keys(), QList<int>{0});
+        QCOMPARE(requests.constLast().mid(1, 3), QByteArray::fromHex("011801"));
+        QCOMPARE(client.pdos().value(0).frameCount, quint64(1));
+        client.receiveFrame(0x190, QByteArray::fromHex("5678"));
+        QCOMPARE(client.pdos().value(0).frameCount, quint64(2));
+    }
+    void canopenSendsRpdoAndReceivesFeedbackAfterSync()
+    {
+        QList<QPair<quint16, QByteArray>> wire;
+        CanopenClient client([&](quint16 id, const QByteArray &data)
+        {
+            wire.append({id, data});
+            return QString{};
+        });
+        using Command = CanopenClient::NmtCommand;
+        QVERIFY(!client.sendSync().isEmpty());
+        QVERIFY(client.start(0x10));
+        client.receiveFrame(0x710, QByteArray::fromHex("7F"));
+        QVERIFY(client.readPdoMappings(1));
+        client.receiveFrame(0x590, QByteArray::fromHex("4300180190010040"));
+        client.receiveFrame(0x590, QByteArray::fromHex("4F001A0001000000"));
+        client.receiveFrame(0x590, QByteArray::fromHex("43001A0110010220"));
+        client.receiveFrame(0x590, QByteArray::fromHex("4F00180201000000"));
+        client.receiveFrame(0x590, QByteArray::fromHex("8000180511000906"));
+        QCOMPARE(client.pdos()[0].fields.size(), 1);
+        QVERIFY(!client.pdos()[0].eventTimerMs);
+        wire.clear();
+
+        QVERIFY(client.readRpdoMappings(1));
+        QCOMPARE(wire.constLast().second, QByteArray::fromHex("4000140100000000"));
+        client.receiveFrame(0x590, QByteArray::fromHex("4300140110020000"));
+        QCOMPARE(wire.constLast().second, QByteArray::fromHex("4000160000000000"));
+        client.receiveFrame(0x590, QByteArray::fromHex("4F00160002000000"));
+        QCOMPARE(wire.constLast().second, QByteArray::fromHex("4000160100000000"));
+        client.receiveFrame(0x590, QByteArray::fromHex("4300160103010120"));
+        client.receiveFrame(0x590, QByteArray::fromHex("430016020D020120"));
+        QCOMPARE(wire.constLast().second, QByteArray::fromHex("4000140200000000"));
+        client.receiveFrame(0x590, QByteArray::fromHex("4F00140201000000"));
+        QCOMPARE(wire.constLast().second, QByteArray::fromHex("4000140500000000"));
+        client.receiveFrame(0x590, QByteArray::fromHex("8000140511000906"));
+        QVERIFY(!client.readingRpdoMappings());
+        QCOMPARE(client.rpdos()[0].cobId, quint16(0x210));
+        QCOMPARE(client.rpdos()[0].transmissionType.value_or(0), quint8(1));
+        QVERIFY(!client.rpdos()[0].eventTimerMs);
+        QCOMPARE(client.rpdos()[0].packValues({5, 0x1446}), QByteArray::fromHex("35A2"));
+        QCOMPARE(client.rpdos().keys(), QList<int>{0});
+        QCOMPARE(client.pdos()[0].fields.size(), 1);
+        QVERIFY(!client.sendRpdo(0, {5, 0x1446}).isEmpty());
+
+        QVERIFY(client.sendNmt(Command::Start).isEmpty());
+        client.receiveFrame(0x710, QByteArray::fromHex("05"));
+        wire.clear();
+        QVERIFY(!client.sendRpdo(0, {8, 0x1446}).isEmpty());
+        QVERIFY(!client.sendRpdo(1, {5, 0x1446}).isEmpty());
+        QVERIFY(wire.isEmpty());
+
+        CanopenSdoPanel dictionary(&client, 0x10, nullptr);
+        CanopenRpdoPanel panel(&client, &dictionary, nullptr);
+        auto *fields = panel.findChild<QTableWidget *>("canopenRpdoFields");
+        auto *preview = panel.findChild<QLabel *>("canopenRpdoPreview");
+        auto *send = panel.findChild<QPushButton *>("canopenSendRpdo");
+        auto *sync = panel.findChild<QPushButton *>("canopenSendSync");
+        QVERIFY(fields && preview && send && sync);
+        QCOMPARE(fields->rowCount(), 2);
+        QVERIFY(!send->isEnabled());
+        fields->item(0, 3)->setText("0x5");
+        fields->item(1, 3)->setText("0x1446");
+        QCOMPARE(preview->text(), QStringLiteral("0x210 [2] 35 A2"));
+        QVERIFY(send->isEnabled());
+        send->click();
+        QCOMPARE(wire.size(), 1);
+        const auto testValue = wire.first().second;
+        QCOMPARE(wire.first().first, quint16(0x210));
+        QCOMPARE(testValue, QByteArray::fromHex("35A2"));
+        QCOMPARE(client.pdos()[0].frameCount, quint64(0));
+        QVERIFY(sync->isEnabled());
+        sync->click();
+        QCOMPARE(wire.size(), 2);
+        QCOMPARE(wire.last().first, quint16(0x080));
+        QVERIFY(wire.last().second.isEmpty());
+        client.receiveFrame(0x190, testValue); // simulated RPDO consumer echoes the applied value after SYNC
+        QCOMPARE(client.pdos()[0].frameCount, quint64(1));
+        QCOMPARE(client.pdos()[0].rawValue(client.pdos()[0].fields[0]), quint64(0xA235));
+        QVERIFY(client.writeObject(0x1600, 0, QByteArray(1, '\0')));
+        QVERIFY(client.rpdos().isEmpty());
+        QVERIFY(client.pdos()[0].fields.isEmpty());
+        QVERIFY(!send->isEnabled());
+    }
+    void canopenDiscoversAndSendsHighNumberedRpdo()
+    {
+        QList<QPair<quint16, QByteArray>> wire;
+        CanopenClient client([&](quint16 id, const QByteArray &data)
+        {
+            wire.append({id, data});
+            return QString{};
+        });
+        QVERIFY(client.start(0x10));
+        client.receiveFrame(0x710, QByteArray::fromHex("05"));
+
+        CanopenSdoPanel dictionary(&client, 0x10, nullptr);
+        CanopenRpdoPanel panel(&client, &dictionary, nullptr);
+        auto *scan = panel.findChild<QPushButton *>("canopenReadRpdo");
+        auto *selection = panel.findChild<QComboBox *>("canopenRpdoSelection");
+        auto *fields = panel.findChild<QTableWidget *>("canopenRpdoFields");
+        auto *preview = panel.findChild<QLabel *>("canopenRpdoPreview");
+        auto *send = panel.findChild<QPushButton *>("canopenSendRpdo");
+        QVERIFY(scan && selection && fields && preview && send);
+        scan->click();
+        QVERIFY(client.readingRpdoMappings());
+        for (quint16 index = 0x1400; index < 0x15FF; ++index)
+        {
+            QCOMPARE(wire.size(), 1);
+            auto missing = wire.takeFirst().second;
+            QCOMPARE(qFromLittleEndian<quint16>(missing.constData() + 1), index);
+            QCOMPARE(quint8(missing[3]), quint8(1));
+            missing[0] = char(0x80);
+            qToLittleEndian<quint32>(0x06020000, missing.data() + 4);
+            client.receiveFrame(0x590, missing);
+        }
+        QCOMPARE(wire.takeFirst().second, QByteArray::fromHex("40FF150100000000"));
+        client.receiveFrame(0x590, QByteArray::fromHex("43FF150132040000"));
+        QCOMPARE(wire.takeFirst().second, QByteArray::fromHex("40FF170000000000"));
+        client.receiveFrame(0x590, QByteArray::fromHex("4FFF170002000000"));
+        client.receiveFrame(0x590, QByteArray::fromHex("43FF170120000610"));
+        client.receiveFrame(0x590, QByteArray::fromHex("43FF170210001710"));
+        client.receiveFrame(0x590, QByteArray::fromHex("4FFF1502FF000000"));
+        client.receiveFrame(0x590, QByteArray::fromHex("80FF150511000906"));
+        QVERIFY(!client.readingRpdoMappings());
+        QCOMPARE(client.rpdos().keys(), QList<int>{511});
+        QCOMPARE(selection->currentText(), QStringLiteral("RPDO 512"));
+        QCOMPARE(fields->rowCount(), 2);
+        QCOMPARE(fields->item(0, 2)->text(), QStringLiteral("UNSIGNED32"));
+        QCOMPARE(fields->item(1, 2)->text(), QStringLiteral("UNSIGNED16"));
+        fields->item(0, 3)->setText("65536");
+        fields->item(1, 3)->setText("65536");
+        QVERIFY(!send->isEnabled());
+        fields->item(1, 3)->setText("500");
+        QCOMPARE(preview->text(), QStringLiteral("0x432 [6] 00 00 01 00 F4 01"));
+        QVERIFY(send->isEnabled());
+        wire.clear();
+        send->click();
+        QCOMPARE(wire.size(), 1);
+        QCOMPARE(wire.constFirst().first, quint16(0x432));
+        QCOMPARE(wire.constFirst().second, QByteArray::fromHex("00000100F401"));
+    }
+    void canopenRemapsOnePdoAndReadsBackPartialFailure()
+    {
+        QList<QByteArray> requests;
+        QList<QByteArray> writes;
+        CanopenClient client([&](quint16 id, const QByteArray &frame)
+        {
+            if (id != 0x610)
+                return QStringLiteral("unexpected COB-ID");
+            requests.append(frame);
+            return QString{};
+        });
+        const auto key = [](int index, int subindex) { return (index << 8) | subindex; };
+        QMap<int, QByteArray> device{
+            {key(0x1800, 1), QByteArray::fromHex("90010040")},
+            {key(0x1800, 2), QByteArray::fromHex("FF")},
+            {key(0x1800, 5), QByteArray::fromHex("6400")},
+            {key(0x1A00, 0), QByteArray::fromHex("01")},
+            {key(0x1A00, 1), QByteArray::fromHex("10010120")}
+        };
+        bool rejectSecondEntry = false;
+        const auto respond = [&]
+        {
+            for (int i = 0; i < 200 && !requests.isEmpty(); ++i)
+            {
+                const auto frame = requests.takeFirst();
+                const int index = qFromLittleEndian<quint16>(frame.constData() + 1);
+                const int subindex = quint8(frame[3]);
+                const auto object = key(index, subindex);
+                QByteArray reply(8, '\0');
+                reply.replace(1, 3, frame.mid(1, 3));
+                if (frame[0] == 0x40)
+                {
+                    QVERIFY(device.contains(object));
+                    const auto value = device.value(object);
+                    reply[0] = char(0x43 | ((4 - value.size()) << 2));
+                    reply.replace(4, value.size(), value);
+                }
+                else
+                {
+                    const int bytes = 4 - ((quint8(frame[0]) >> 2) & 3);
+                    writes.append(frame);
+                    if (index == 0x1A00)
+                    {
+                        QVERIFY(qFromLittleEndian<quint32>(device.value(key(0x1800, 1)).constData()) & 0x80000000U);
+                        if (subindex)
+                            QCOMPARE(device.value(key(0x1A00, 0)), QByteArray(1, '\0'));
+                    }
+                    if (object == key(0x1A00, 2) && rejectSecondEntry)
+                    {
+                        reply[0] = char(0x80);
+                        qToLittleEndian<quint32>(0x06040041, reply.data() + 4);
+                    }
+                    else
+                    {
+                        device[object] = frame.mid(4, bytes);
+                        reply[0] = 0x60;
+                    }
+                }
+                client.receiveFrame(0x590, reply);
+            }
+            QVERIFY(requests.isEmpty());
+        };
+
+        QVERIFY(client.start(0x10));
+        client.receiveFrame(0x710, QByteArray::fromHex("7F"));
+        QVERIFY(client.readPdoConfiguration(false, 0));
+        respond();
+        QVERIFY(client.canApplyPdoConfiguration());
+        const auto original = *client.originalPdoConfiguration();
+        auto desired = original;
+        desired.cobId = 0x40000191;
+        desired.mapping = {0x20010108, 0x20010208};
+        desired.transmissionType = 1;
+        desired.eventTimerMs = 25;
+        QVERIFY(client.applyPdoConfiguration(desired).isEmpty());
+        QVERIFY(!client.canSelectNode());
+        respond();
+        const QList<QByteArray> expectedWrites{
+            QByteArray::fromHex("23001801900100C0"), // disable old PDO
+            QByteArray::fromHex("23001801910100C0"), // set the new COB-ID while disabled
+            QByteArray::fromHex("2F00180201000000"),
+            QByteArray::fromHex("2B00180519000000"),
+            QByteArray::fromHex("2F001A0000000000"),
+            QByteArray::fromHex("23001A0108010120"),
+            QByteArray::fromHex("23001A0208020120"),
+            QByteArray::fromHex("2F001A0002000000"),
+            QByteArray::fromHex("2300180191010040")
+        };
+        QCOMPARE(writes, expectedWrites);
+        QVERIFY(client.pdoObservationComplete());
+        QVERIFY(*client.originalPdoConfiguration() == original);
+        QVERIFY(*client.observedPdoConfiguration() == desired);
+        QVERIFY(client.pdoConfigurationStatus().contains(QStringLiteral("已读回核对")));
+        QVERIFY(!client.canApplyPdoConfiguration());
+
+        writes.clear();
+        CanopenPdoEditorPanel panel(&client, nullptr);
+        auto *load = panel.findChild<QPushButton *>("canopenLoadPdoConfiguration");
+        auto *apply = panel.findChild<QPushButton *>("canopenApplyPdoConfiguration");
+        auto *mapping = panel.findChild<QPlainTextEdit *>("canopenPdoDraftMapping");
+        auto *status = panel.findChild<QLabel *>("canopenPdoConfigurationStatus");
+        QVERIFY(load && apply && mapping && status);
+        load->click();
+        respond();
+        QVERIFY(mapping->toPlainText().contains(QStringLiteral("0x2001:02 8")));
+        mapping->setPlainText("0x2001:03 0");
+        QVERIFY(!apply->isEnabled());
+        mapping->setPlainText("0x2001:03 8\n0x2001:04 8");
+        desired.mapping = {0x20010308, 0x20010408};
+        rejectSecondEntry = true;
+        QVERIFY(apply->isEnabled());
+        apply->click();
+        respond();
+        QVERIFY(client.pdoObservationComplete());
+        QCOMPARE(*client.observedPdoConfiguration()->cobId, quint32(0xC0000191));
+        QVERIFY(client.observedPdoConfiguration()->mapping.isEmpty());
+        QVERIFY(client.pdoConfigurationStatus().contains(QStringLiteral("写入映射条目 2失败")));
+        QVERIFY(status->text().contains(QStringLiteral("已读回设备当前配置")));
+        QVERIFY(!writes.contains(expectedWrites.last()));
+
+        QVERIFY(client.readPdoConfiguration(false, 0));
+        respond();
+        writes.clear();
+        device[key(0x1800, 2)] = QByteArray::fromHex("02");
+        QVERIFY(client.applyPdoConfiguration(desired).isEmpty());
+        respond();
+        QVERIFY(writes.isEmpty());
+        QVERIFY(client.pdoConfigurationStatus().contains(QStringLiteral("设备配置已变化")));
+    }
+    void canopenPeriodicSyncWrapsAndStops()
+    {
+        QList<QByteArray> sent;
+        QString sendError;
+        CanopenClient client([&](quint16 id, const QByteArray &data)
+        {
+            if (id != 0x080)
+                return QStringLiteral("unexpected COB-ID");
+            sent.append(data);
+            return sendError;
+        });
+        QSignalSpy status(&client, &CanopenClient::syncStatusChanged);
+        QVERIFY(!client.startPeriodicSync(10, 0).isEmpty());
+        QVERIFY(client.start(0x10));
+        QVERIFY(!client.startPeriodicSync(0, 0).isEmpty());
+        QVERIFY(!client.startPeriodicSync(10, 1).isEmpty());
+        QVERIFY(client.startPeriodicSync(10, 3).isEmpty());
+        QVERIFY(!client.sendSync().isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(sent.size() >= 5, 600);
+        QCOMPARE(sent.mid(0, 5), QList<QByteArray>({
+            QByteArray(1, char(1)), QByteArray(1, char(2)), QByteArray(1, char(3)),
+            QByteArray(1, char(1)), QByteArray(1, char(2))}));
+        client.stopPeriodicSync();
+        QVERIFY(!client.periodicSyncRunning());
+        const auto stopped = sent.size();
+        QTest::qWait(35);
+        QCOMPARE(sent.size(), stopped);
+
+        QVERIFY(client.startPeriodicSync(10, 0).isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(sent.size() > stopped, 400);
+        QVERIFY(sent.constLast().isEmpty());
+        sendError = QStringLiteral("test error");
+        QTRY_VERIFY_WITH_TIMEOUT(!client.periodicSyncRunning(), 400);
+        QVERIFY(status.constLast().first().toString().contains(sendError));
+        sendError.clear();
+        QVERIFY(client.startPeriodicSync(10, 0).isEmpty());
+        client.receiveFrame(0x080, {});
+        QVERIFY(!client.periodicSyncRunning());
+        QVERIFY(!client.startPeriodicSync(10, 0).isEmpty());
+        client.stop();
+        QVERIFY(client.start(0x10));
+        QVERIFY(client.startPeriodicSync(10, 0).isEmpty());
+        client.stop();
+        QVERIFY(!client.periodicSyncRunning());
     }
     void parserRatioValuesBecomePercentages()
     {
@@ -776,7 +1337,9 @@ private slots:
     void disconnectedAndStaleStatus()
     {
         StatusPanel panel;
+        StatusPanel bound;
         panel.setConnected(true);
+        bound.setConnected(true);
         MachineStatus status;
         status.running = true;
         status.rpm = 1450;
@@ -786,7 +1349,21 @@ private slots:
         QVERIFY(hasText(&panel, QString("1450 rpm")));
         QVERIFY(hasText(&panel, QString("1500 rpm")));
         QVERIFY(hasText(&panel, QString("-50 rpm")));
+        TelemetrySample speed;
+        speed.rpm = 1450;
+        bound.updateTelemetry(speed);
+        TelemetrySample setpoint;
+        setpoint.targetRpm = 1500;
+        bound.updateTelemetry(setpoint);
+        bound.refreshFreshness();
+        QVERIFY(hasText(&bound, QStringLiteral("-50 rpm")));
         QTest::qWait(2100);
+        setpoint.crushRate = 12.3;
+        bound.updateTelemetry(setpoint);
+        QVERIFY(hasText(&bound, QStringLiteral("12.3 %")));
+        QVERIFY(hasText(&bound, QStringLiteral("1500 rpm")));
+        QVERIFY(!hasText(&bound, QStringLiteral("1450 rpm")));
+        QVERIFY(!hasText(&bound, QStringLiteral("-50 rpm")));
         panel.refreshFreshness();
         QVERIFY(hasText(&panel, QString::fromUtf8("数据过期")));
         QVERIFY(!hasText(&panel, QString("1450 rpm")));
@@ -801,7 +1378,7 @@ private slots:
         panel.setConnected(true);
         QVERIFY(hasText(&panel, QString::fromUtf8("等待数据")));
     }
-    void consoleCanReopenAndOldLayoutMigrates()
+    void consoleReopensAndOldLayoutMigrates()
     {
         QSettings settings;
         // 模拟上一版：控制台在底部且已关闭的布局。
@@ -888,21 +1465,20 @@ private slots:
     {
         MainWindow w;
         w.show();
-        auto *sensor = w.findChild<CanPanel *>("sensorCanPanel");
         auto *wave = w.findChild<WavePanel *>();
         auto *rec = w.findChild<RecordingPanel *>();
-        sensor->connectionChanged(true);
+        wave->startRecording();
         QVERIFY(wave->isRecording());
         for (int i = 0; i < 20; ++i)
         {
-            sensor->frameReceived(0x100, canQualityFrame());
+            appendSample(wave);
             QTest::qWait(2);
         }
         const auto path = wave->bufferFileName();
         QCOMPARE(wave->sampleCount(), 20);
         QVERIFY(wave->flushRecording());
         QVERIFY(QMetaObject::invokeMethod(wave, "togglePause", Q_ARG(bool, true)));
-        sensor->frameReceived(0x100, canQualityFrame());
+        appendSample(wave);
         QCOMPARE(wave->sampleCount(), 21);
         QVERIFY(QMetaObject::invokeMethod(wave, "togglePause", Q_ARG(bool, false)));
         auto *quality = wave->findChild<QCustomPlot *>("qualityPlot");
@@ -912,19 +1488,19 @@ private slots:
         QVERIFY(recordButton);
         recordButton->click();
         QVERIFY(!wave->isRecording());
-        sensor->frameReceived(0x100, canQualityFrame());
+        appendSample(wave);
         QCOMPARE(wave->sampleCount(), 21);
         QCOMPARE(quality->graph(0)->dataCount(), plottedBeforeStop);
         wave->clearData();
         QCOMPARE(wave->sampleCount(), 0);
-        sensor->frameReceived(0x100, canQualityFrame(0.4f));
+        appendSample(wave, 40.0);
         QCOMPARE(wave->sampleCount(), 1);
         QVERIFY(wave->lastTime() < .05);
         QMetaObject::invokeMethod(rec, "refreshStats");
         for (auto *l : rec->findChildren<QLabel *>())
             if (l->text().contains(QString::fromUtf8("点/秒")))
                 QVERIFY(!l->text().startsWith('-'));
-        sensor->connectionChanged(false);
+        QVERIFY(wave->stopRecording());
         QVERIFY(!wave->isRecording());
         QVERIFY(wave->openSession(path));
         QVERIFY(wave->isPlayback());
@@ -944,57 +1520,6 @@ private slots:
         SampleArchive persisted;
         QVERIFY(persisted.open(path));
         QCOMPARE(persisted.count(), 21);
-    }
-    void canShellCommandListUsesPagedUtf8Replies()
-    {
-        ShellCommandDialog dialog;
-        dialog.setConnected(ShellCommandDialog::Transport::Can, true);
-        QSignalSpy requests(&dialog, &ShellCommandDialog::canPageRequested);
-        QSignalSpy uartRequests(&dialog, &ShellCommandDialog::queryRequested);
-        dialog.queryPreferred(ShellCommandDialog::Transport::Uart);
-        QCOMPARE(uartRequests.count(), 0);
-        QCOMPARE(requests.count(), 1);
-        QCOMPARE(requests[0][0].toByteArray(), QByteArray::fromHex("050000"));
-
-        QByteArray report("shell-info begin\r\n"
-                          "command name=ping opcode=0x01 help=检查设备是否在线\r\n"
-                          "command name=speed opcode=none help=设置目标转速\r\n"
-                          "shell-info end\r\n");
-        report.append(QByteArray((4 - report.size() % 4) % 4, '\n'));
-        const auto reply = [](quint16 page, const QByteArray &bytes)
-        {
-            auto response = QByteArray::fromHex("05000000");
-            qToLittleEndian(page, response.data() + 2);
-            return response + bytes;
-        };
-        auto *table = dialog.findChild<QTableWidget *>("shellCommandTable");
-        const int pages = int(report.size() / 4);
-        for (int page = 0; page < pages; ++page)
-        {
-            QCOMPARE(requests.count(), page + 1);
-            const auto request = requests[page][0].toByteArray();
-            QCOMPARE(request[0], '\x05');
-            QCOMPARE(qFromLittleEndian<quint16>(request.constData() + 1), quint16(page));
-            const auto response = reply(quint16(page), report.mid(4 * page, 4));
-            if (page == 1)
-            {
-                dialog.receiveCan(0x403, response);
-                dialog.receiveCan(0x402, reply(0, report.left(4)));
-                QCOMPARE(requests.count(), 2);
-            }
-            dialog.receiveCan(0x402, response);
-        }
-        QCOMPARE(table->rowCount(), 0);
-        QCOMPARE(requests.count(), pages + 1);
-        dialog.receiveCan(0x402, reply(quint16(pages), {}));
-        QCOMPARE(table->rowCount(), 2);
-        QCOMPARE(table->item(0, 2)->text(), QString("检查设备是否在线"));
-        QCOMPARE(table->item(1, 1)->text(), QString("仅 UART"));
-
-        dialog.query();
-        dialog.receiveCan(0x402, QByteArray::fromHex("0501"));
-        QVERIFY(dialog.findChild<QLabel *>("shellCommandStatus")->text().contains("0x01"));
-        QCOMPARE(table->rowCount(), 0);
     }
     void closeFlushesPendingAndCommandFailureKeepsText()
     {
@@ -1032,9 +1557,8 @@ private slots:
         QCOMPARE(unlockpt(consoleMaster), 0);
         const auto consoleName = QString::fromLocal8Bit(ptsname(consoleMaster));
         MainWindow w;
-        auto *sensor = w.findChild<CanPanel *>("sensorCanPanel");
-        sensor->connectionChanged(true);
         auto *wave = w.findChild<WavePanel *>();
+        wave->startRecording();
         QVERIFY(wave->isRecording());
         auto *console = w.findChild<SerialPanel *>("consoleUartPanel");
         auto *consolePorts = console->findChild<QComboBox *>("serialPortCombo");
@@ -1044,11 +1568,10 @@ private slots:
         QVERIFY(console->isOpen());
         const QByteArray statusText("device ready\n");
         QCOMPARE(::write(consoleMaster, statusText.constData(), statusText.size()), statusText.size());
-        sensor->frameReceived(0x100, canQualityFrame());
-        sensor->frameReceived(0x101, frame().mid(9, 8));
-        sensor->frameReceived(0x100, canQualityFrame());
+        appendSample(wave);
+        appendSample(wave);
+        appendSample(wave);
         QCOMPARE(wave->sampleCount(), 3);
-        QTRY_VERIFY(hasText(w.findChild<StatusPanel *>(), QString::fromUtf8("运行中")));
         QTRY_VERIFY(
             w.findChild<LogPanel *>()->findChild<QPlainTextEdit *>()->toPlainText().contains(
                 "device ready"));
@@ -1099,7 +1622,7 @@ private slots:
         w.findChild<QDockWidget *>("consoleDock")->show();
         QCOMPARE(tabs->count(), 4);
         QCOMPARE(tabs->tabText(1), QString("UART 终端"));
-        QCOMPARE(tabs->tabText(2), QString("CAN"));
+        QCOMPARE(tabs->tabText(2), QString("CANopen"));
         tabs->setCurrentIndex(0);
         QVERIFY(command->isVisible());
         tabs->setCurrentIndex(1);
@@ -1141,7 +1664,9 @@ private slots:
         QVERIFY(commandPage->isVisible());
         QVERIFY(logPanel->findChild<QLineEdit *>("logSearch")->hasFocus());
         tabs->setCurrentIndex(2);
-        QVERIFY(w.findChild<CanCommandBar *>()->isVisible());
+        QVERIFY(w.findChild<QWidget *>("canopenConsolePage")->isVisible());
+        QVERIFY(!logPanel->isVisible());
+        tabs->setCurrentIndex(0);
         QTRY_VERIFY(logPanel->y() < commandPage->height() / 2);
         const auto compactScreenshot = qEnvironmentVariable("SERIAL_WAVE_COMPACT_CONSOLE_SCREENSHOT");
         if (!compactScreenshot.isEmpty())
@@ -1166,7 +1691,7 @@ private slots:
         const QByteArray firstReply("> shell-info\r\nshell-info begin\r\n"
                                     "can_request_id=0x401 can_reply_id=0x402\r\n"
                                     "command name=ping opcode=0x01 help=检查设备是否在线\r\n"
-                                    "command name=speed opcode=none help=");
+                                    "command name=speed help=");
         const auto help = QString("设置目标转速").toUtf8();
         const auto fragment = firstReply + help.left(1);
         QCOMPARE(::write(consoleMaster, fragment.constData(), fragment.size()), fragment.size());
@@ -1176,10 +1701,9 @@ private slots:
         QCOMPARE(::write(consoleMaster, remainder.constData(), remainder.size()), remainder.size());
         QTRY_COMPARE(table->rowCount(), 2);
         QCOMPARE(table->item(0, 0)->text(), QString("ping"));
-        QCOMPARE(table->item(0, 1)->text(), QString("0x01"));
+        QCOMPARE(table->item(0, 1)->text(), QString("检查设备是否在线"));
         QCOMPARE(table->item(1, 0)->text(), QString("speed"));
-        QCOMPARE(table->item(1, 1)->text(), QString("仅 UART"));
-        QCOMPARE(table->item(1, 2)->text(), QString("设置目标转速"));
+        QCOMPARE(table->item(1, 1)->text(), QString("设置目标转速"));
         const auto tableScreenshot = qEnvironmentVariable("SERIAL_WAVE_COMMAND_TABLE_SCREENSHOT");
         if (!tableScreenshot.isEmpty())
             QVERIFY(shellDialog->grab().save(tableScreenshot));
@@ -1190,6 +1714,22 @@ private slots:
         auto *quick = w.findChild<QWidget *>("quickSettingsPage");
         QVERIFY(quick->isVisible());
         QVERIFY(!logPanel->isVisible());
+        auto *autoMode = quick->findChild<QPushButton *>("quickAutoMode");
+        QVERIFY(autoMode->isCheckable());
+        const auto gotAutoModeRequest = [&](const QByteArray &request)
+        {
+            char bytes[128];
+            const auto count = ::read(consoleMaster, bytes, sizeof(bytes));
+            if (count > 0)
+                received.append(bytes, count);
+            return received.endsWith(request);
+        };
+        QTRY_VERIFY(gotAutoModeRequest("automode\r"));
+        QVERIFY(!autoMode->isEnabled());
+        console->dataReceived("\r\nautomode=");
+        console->dataReceived("off\r\n");
+        QVERIFY(autoMode->isEnabled());
+        QVERIFY(!autoMode->isChecked());
         int pendingCount = 0;
         for (auto *button : quick->findChildren<QPushButton *>())
         {
@@ -1211,7 +1751,7 @@ private slots:
         logToggle->click();
         QVERIFY(!logPanel->isVisible());
         tabs->setCurrentIndex(2);
-        QVERIFY(logPanel->isVisible());
+        QVERIFY(!logPanel->isVisible());
         tabs->setCurrentIndex(3);
         QVERIFY(!logPanel->isVisible());
         w.findChild<QAction *>("searchLogAction")->trigger();
@@ -1230,30 +1770,68 @@ private slots:
         target->setValue(-123.25);
         QVERIFY(setSpeed->isEnabled());
         QVERIFY(readSpeed->isEnabled());
+        auto *speedReply = quick->findChild<QLabel *>("quickSpeedReply");
+        auto *actuatorReply = quick->findChild<QLabel *>("quickActuatorReply");
         setSpeed->click();
+        QVERIFY(speedReply->text().contains("已排队"));
+        QVERIFY(!readSpeed->isEnabled());
+        QTRY_VERIFY(gotAutoModeRequest("speed -123.25\r"));
+        console->dataReceived("target_rpm=-");
+        QVERIFY(!readSpeed->isEnabled());
+        console->dataReceived("123.25 raw_rpm=0.00 rpm=0.00 pwm=0\r\n");
+        QVERIFY(speedReply->text().contains("设备已接受"));
         readSpeed->click();
+        QTRY_VERIFY(gotAutoModeRequest("speed\r"));
+        console->dataReceived("target_rpm=-123.25 raw_rpm=0.00 rpm=0.00 pwm=0\r\n");
         QCOMPARE(pwm->minimum(), -1000);
         QCOMPARE(pwm->maximum(), 1000);
         pwm->setValue(-321);
         setPwm->click();
+        QTRY_VERIFY(gotAutoModeRequest("pwm -321\r"));
+        console->dataReceived("manual_pwm=-321 pid=off\r\n");
         pid->setCurrentIndex(1);
         setPid->click();
+        QTRY_VERIFY(gotAutoModeRequest("pid on\r"));
+        console->dataReceived("pid=on\r\n");
         pid->setCurrentIndex(0);
         setPid->click();
+        QTRY_VERIFY(gotAutoModeRequest("pid off\r"));
+        console->dataReceived("pid=off\r\n");
         readPid->click();
-        const QByteArray quickCommands("speed -123.25\r" "speed\r" "pwm -321\r" "pid on\r" "pid off\r" "pid\r");
-        QTRY_VERIFY_WITH_TIMEOUT(([&]
-        {
-            char bytes[128];
-            const auto count = ::read(consoleMaster, bytes, sizeof(bytes));
-            if (count > 0)
-                received.append(bytes, count);
-            return received.endsWith(quickCommands);
-        }()), 2000);
-        QVERIFY(wave->sessionEvents().constLast().message.contains("[UART] pid"));
+        QTRY_VERIFY(gotAutoModeRequest("pid\r"));
+        console->dataReceived("pid=off\r\n");
+        auto *actuator = quick->findChild<QDoubleSpinBox *>("quickActuatorPosition");
+        auto *setActuator = quick->findChild<QPushButton *>("quickSetActuatorPosition");
+        QCOMPARE(actuator->minimum(), 0.0);
+        QCOMPARE(actuator->maximum(), 30.0);
+        QVERIFY(setActuator->isEnabled());
+        actuator->setValue(12.5);
+        setActuator->click();
+        QTRY_VERIFY(gotAutoModeRequest("actuator goto 12.50\r"));
+        console->dataReceived("actuator busy\r\n");
+        QVERIFY(actuatorReply->text().contains("设备拒绝"));
+        setActuator->click();
+        QTRY_VERIFY(gotAutoModeRequest("actuator goto 12.50\r"));
+        console->dataReceived("actuator command accepted\r\n");
+        QVERIFY(actuatorReply->text().contains("设备已接受"));
+        autoMode->click();
+        QVERIFY(!autoMode->isChecked());
+        QVERIFY(!autoMode->isEnabled());
+        QTRY_VERIFY(gotAutoModeRequest("automode on\r"));
+        console->dataReceived("automode=on\r\n");
+        QVERIFY(autoMode->isChecked());
+        QVERIFY(autoMode->isEnabled());
+        autoMode->click();
+        QVERIFY(autoMode->isChecked());
+        QTRY_VERIFY(gotAutoModeRequest("automode off\r"));
+        console->dataReceived("automode=off\r\n");
+        QVERIFY(!autoMode->isChecked());
+        QVERIFY(wave->sessionEvents().constLast().message.contains("[UART] automode off"));
+        readSpeed->click();
+        QTRY_VERIFY_WITH_TIMEOUT(speedReply->text().contains("回执超时"), 2500);
+        QVERIFY(readSpeed->isEnabled());
 
-        sensor->connectionChanged(false);
-        QVERIFY(!wave->isRecording());
+        QVERIFY(wave->stopRecording());
         QVERIFY(console->isOpen());
         QVERIFY(QMetaObject::invokeMethod(console, "onOpenClicked"));
         QVERIFY(!setSpeed->isEnabled());
@@ -1261,6 +1839,8 @@ private slots:
         QVERIFY(!setPwm->isEnabled());
         QVERIFY(!setPid->isEnabled());
         QVERIFY(!readPid->isEnabled());
+        QVERIFY(!setActuator->isEnabled());
+        QVERIFY(!autoMode->isEnabled());
         const auto path = wave->bufferFileName();
         w.close();
         SampleArchive archive;
@@ -1504,10 +2084,9 @@ private slots:
     void rawHexLoggingDoesNotLimitAcquisition()
     {
         MainWindow w;
-        auto *sensor = w.findChild<CanPanel *>("sensorCanPanel");
-        sensor->connectionChanged(true);
         auto *console = w.findChild<SerialPanel *>("consoleUartPanel");
         auto *wave = w.findChild<WavePanel *>();
+        wave->startRecording();
         auto *log = w.findChild<LogPanel *>();
         auto *mode = log->findChild<QComboBox *>("receiveLogMode");
         auto *view = log->findChild<QPlainTextEdit *>("logView");
@@ -1516,7 +2095,7 @@ private slots:
         for (int i = 0; i < 1000; ++i)
             batch += frame();
         for (int i = 0; i < 1000; ++i)
-            sensor->frameReceived(0x100, canQualityFrame());
+            appendSample(wave);
         console->dataReceived(batch);
         QCOMPARE(wave->sampleCount(), 1000);
         QTRY_VERIFY(view->toPlainText().contains("FF CD CC CC 3D"));
@@ -1524,7 +2103,7 @@ private slots:
         mode->setCurrentIndex(2);
         QTest::qWait(100);
         const auto before = view->toPlainText();
-        sensor->frameReceived(0x100, canQualityFrame());
+        appendSample(wave);
         console->dataReceived(frame());
         QCOMPARE(wave->sampleCount(), 1001);
         QTest::qWait(180);
@@ -1858,15 +2437,16 @@ private slots:
     void sessionEventsFollowOperationsAndReplay()
     {
         MainWindow window;
-        auto *sensor = window.findChild<CanPanel *>("sensorCanPanel");
+        auto *sensor = window.findChild<CanPanel *>("canConfigPanel");
         auto *wave = window.findChild<WavePanel *>();
+        wave->startRecording();
         sensor->connectionChanged(true);
-        sensor->frameReceived(0x100, canQualityFrame());
+        appendSample(wave);
         QTest::qWait(10);
         QVERIFY(wave->addSessionEvent("note", "第一次实验"));
         const auto noteTime = wave->sessionEvents().back().time;
-        sensor->frameReceived(0x100, canQualityFrame());
-        QVERIFY(wave->lastTime() >= noteTime); // 事件与解析器使用同一个单调时钟起点
+        appendSample(wave);
+        QVERIFY(wave->lastTime() >= noteTime); // 事件与采样共用会话时钟
         QVERIFY(wave->lastTime() - noteTime < .05);
         sensor->connectionChanged(false);
         QCOMPARE(wave->sessionEvents().size(), 5);
@@ -1948,41 +2528,35 @@ private slots:
         parser.feed(frame());
         QVERIFY(qIsNaN(status.actuatorPosition));
     }
-    void actuatorStateAndMissingDataAreDistinct()
+    void actuatorPositionAndAutoModeHaveIndependentFreshness()
     {
         StatusPanel panel;
         panel.setConnected(true);
         auto *position = panel.findChild<QLabel *>("actuatorPositionValue");
-        auto *state = panel.findChild<QLabel *>("actuatorStateValue");
+        auto *state = panel.findChild<QLabel *>("autoControlStateValue");
         auto *progress = panel.findChild<QProgressBar *>("actuatorProgress");
-        QCOMPARE(state->text(), QString::fromUtf8("暂无数据"));
+        QCOMPARE(state->text(), QString("状态未知"));
         MachineStatus status;
-        status.rpm = 1500;
-        status.running = true;
         status.actuatorPosition = 42.5;
-        status.actuatorState = ActuatorState::Extending;
         panel.updateStatus(status);
         QCOMPARE(position->text(), QString("42.5 %"));
         QCOMPARE(progress->value(), 425);
-        QCOMPARE(state->text(), QString::fromUtf8("伸出中"));
-        status.actuatorState = ActuatorState::Retracting;
-        panel.updateStatus(status);
-        QCOMPARE(state->text(), QString::fromUtf8("缩回中"));
-        status.actuatorState = ActuatorState::Fault;
-        panel.updateStatus(status);
-        QCOMPARE(state->text(), QString::fromUtf8("故障"));
+        QCOMPARE(state->text(), QString("状态未知"));
+        QVERIFY(!panel.updateAutoMode(false));
+        QCOMPARE(state->text(), QString("手动模式"));
+        QVERIFY(panel.updateAutoMode(true));
+        QCOMPARE(state->text(), QString("自动模式"));
         QTest::qWait(2050);
-        panel.refreshFreshness();
-        QCOMPARE(state->text(), QString::fromUtf8("数据过期"));
-        QVERIFY(!progress->isEnabled());
+        panel.updateStatus(status);
+        QVERIFY(progress->isEnabled());
+        QCOMPARE(state->text(), QString("状态未知"));
         panel.setConnected(false);
-        QCOMPARE(state->text(), QString::fromUtf8("未连接"));
+        QCOMPARE(state->text(), QString("未连接"));
         panel.setConnected(true);
-        panel.updateStatus(MachineStatus{});
         QCOMPARE(position->text(), QString("--"));
-        QCOMPARE(state->text(), QString::fromUtf8("暂无数据"));
+        QCOMPARE(state->text(), QString("状态未知"));
         panel.setReplayMode(true);
-        QCOMPARE(state->text(), QString::fromUtf8("历史回看"));
+        QCOMPARE(state->text(), QString("历史回看"));
     }
     void actuatorArchiveExportAndHistoryRemainCompatible()
     {
@@ -2039,41 +2613,6 @@ private slots:
         QVERIFY(panel.stopRecording());
         QVERIFY(archive.open(panel.bufferFileName()));
         QCOMPARE(archive.channelCount(), sampleChannelCount); // 回看旧文件后新记录仍用新格式
-    }
-    void canActuatorReceptionKeepsLatestFeedbackAcrossQualityFrames()
-    {
-        MainWindow window;
-        auto *sensor = window.findChild<CanPanel *>("sensorCanPanel");
-        auto *wave = window.findChild<WavePanel *>();
-        auto *status = window.findChild<StatusPanel *>();
-        sensor->connectionChanged(true);
-        const auto payload = actuatorFrame(62.5, ActuatorState::Retracting).mid(17, 5);
-        sensor->frameReceived(0x102, payload.left(4));
-        QCOMPARE(wave->sampleCount(), 0);
-        sensor->frameReceived(0x102, payload);
-        QCOMPARE(wave->sampleCount(), 1);
-        QCOMPARE(status->findChild<QLabel *>("actuatorPositionValue")->text(), QString("62.5 %"));
-        QCOMPARE(status->findChild<QLabel *>("actuatorStateValue")->text(), QString::fromUtf8("缩回中"));
-        auto *plot = wave->findChild<QCustomPlot *>("actuatorPlot");
-        QCOMPARE(plot->graph(0)->data()->constBegin()->value, 62.5);
-        sensor->frameReceived(0x100, canQualityFrame());
-        QCOMPARE(wave->sampleCount(), 2);
-        QCOMPARE(status->findChild<QLabel *>("actuatorStateValue")->text(), QString::fromUtf8("缩回中"));
-        QCOMPARE(plot->graph(0)->dataCount(), 1);
-        QVERIFY(wave->stopRecording());
-        SampleArchive archive;
-        QVERIFY(archive.open(wave->bufferFileName()));
-        QVector<double> positions, states;
-        QVERIFY(archive.forEachSample([&](double, const double *values)
-        {
-            positions << values[4]; states << values[5]; return true;
-        }));
-        QCOMPARE(positions.size(), 2);
-        QCOMPARE(positions[0], 62.5);
-        QCOMPARE(states[0], double(ActuatorState::Retracting));
-        QVERIFY(qIsNaN(positions[1]));
-        QVERIFY(qIsNaN(states[1]));
-        window.close();
     }
     void missingActuatorSamplesDoNotPoisonStatistics()
     {
@@ -2549,9 +3088,8 @@ private slots:
         w.show();
         w.resize(1700, 1300);
         w.resetLayout();
-        auto *sensor = w.findChild<CanPanel *>("sensorCanPanel");
-        sensor->connectionChanged(true);
         auto *wave = w.findChild<WavePanel *>();
+        wave->startRecording();
         for (int i = 0; i < 400; ++i)
             wave->addData(i * .05, {10 + 2 * std::sin(i * .1), 2 + .5 * std::cos(i * .08),
                                     1450 + 30 * std::sin(i * .07), 1500,
@@ -2568,7 +3106,9 @@ private slots:
         status.running = true;
         status.frames = 400;
         status.updateHz = 20;
-        w.findChild<StatusPanel *>()->updateStatus(status);
+        auto *statusPanel = w.findChild<StatusPanel *>();
+        statusPanel->setConnected(true);
+        statusPanel->updateStatus(status);
         QMetaObject::invokeMethod(w.findChild<RecordingPanel *>(), "refreshStats");
         QTest::qWait(150);
         const auto plots = wave->findChildren<QCustomPlot *>();

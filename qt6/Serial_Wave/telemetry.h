@@ -7,6 +7,7 @@
 constexpr int sampleChannelCount = 6;
 constexpr int waveformChannelCount = 5;
 constexpr int waveformPlotCount = 3;
+constexpr double actuatorStrokeMm = 30.0;
 constexpr std::array<int, waveformPlotCount> plotGraphCounts{2, 2, 1};
 
 enum class ActuatorState : int
@@ -30,6 +31,7 @@ struct TelemetrySample
     double targetRpm = qQNaN();
     double actuatorPosition = qQNaN(); // 0～100%，NaN 表示此帧没有推杆反馈
     ActuatorState actuatorState = ActuatorState::Unknown;
+    double actuatorPositionMm = qQNaN(); // CAN 上报的原始位置
     std::array<double, sampleChannelCount> values() const
     {
         return {crushRate, impurityRate, rpm, targetRpm, actuatorPosition,

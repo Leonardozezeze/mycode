@@ -61,7 +61,7 @@ RecordingPanel::RecordingPanel(QWidget *parent) : QWidget(parent)
     buttons->addWidget(newBtn);
     layout->addLayout(buttons);
     m_autoExportCheck = new QCheckBox(tr("断开时导出 CSV"), this);
-    m_autoExportCheck->setToolTip(tr("原始会话始终自动保存；勾选后断开传感连接时额外导出 CSV。"));
+    m_autoExportCheck->setToolTip(tr("原始会话始终自动保存；勾选后记录期间断开 CAN 接口时额外导出 CSV。"));
     m_autoExportCheck->setChecked(QSettings().value("recording/autoExport", false).toBool());
     auto *directory = new QPushButton(tr("记录目录"), this);
     auto *cleanup = new QPushButton(tr("清理历史…"), this);
