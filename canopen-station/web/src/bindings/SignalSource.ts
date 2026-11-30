@@ -3,4 +3,4 @@
 /**
  * 信号来源。
  */
-export type SignalSource = "none" | "canopenTpdo" | "canopenSdo";
+export type SignalSource = "none" | "canopenTpdo" | "canopenSdo" | "derived";

@@ -16,6 +16,15 @@
       "revision": 0,
       "eds": "Embassy CANopen.eds",
       "note": ""
+    },
+    {
+      "id": "YTCH CANopen servo drive",
+      "name": "YTCH CANopen servo drive",
+      "vendorName": "YTCH",
+      "productName": "YTCH CANopen servo drive",
+      "revision": 0,
+      "eds": "YTCH CANopen servo drive.eds",
+      "note": ""
     }
   ],
   "bindings": [
@@ -24,14 +33,21 @@
       "node": 16,
       "device": "CANopen Virtual Sensor",
       "note": "",
-      "confirmed": false
+      "confirmed": true
     },
     {
       "interface": "can0",
       "node": 17,
       "device": "Embassy CANopen",
       "note": "",
-      "confirmed": false
+      "confirmed": true
+    },
+    {
+      "interface": "can0",
+      "node": 18,
+      "device": "YTCH CANopen servo drive",
+      "note": "",
+      "confirmed": true
     }
   ]
 }

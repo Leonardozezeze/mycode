@@ -1,6 +1,11 @@
 //! SWAVE001 会话格式（v3）：固定 24 字节头 + 可变列数的定长样本。
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
+mod replay;
+pub use replay::{
+    Calculation, DerivedColumn, Metadata, Replay, ReplayMetadata, SampleOperand, INVALID, UNCHANGED,
+};
+
 const MAGIC: &[u8; 8] = b"SWAVE001";
 const MAX_CHANNELS: u32 = 4096;
 

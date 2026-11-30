@@ -1,19 +1,24 @@
 use std::{
-    fs::{self, File},
-    io::{self, BufReader},
+    fs::{self, File, OpenOptions},
+    io::{self, BufReader, Read, Seek},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
 };
 
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     extract::{Path as RoutePath, Query, State},
     http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
 use serde::{Deserialize, Serialize};
-use station_protocol::archive::Samples;
+use station_protocol::archive::{Metadata, Replay, Samples, INVALID, UNCHANGED};
+use tokio::io::AsyncReadExt;
 
 use crate::AppState;
 
@@ -32,15 +37,11 @@ struct SessionInfo {
     active: bool,
 }
 
-#[derive(Deserialize)]
-struct Metadata {
-    project: String,
-    columns: Vec<String>,
-}
-
 struct Session {
     info: SessionInfo,
     reader: Samples<BufReader<File>>,
+    replay: Replay,
+    marked_updates: bool,
 }
 
 impl Session {
@@ -69,34 +70,50 @@ impl Session {
         } else {
             0.0
         };
-        let sidecar = path.with_extension("json");
-        let meta = sidecar
-            .symlink_metadata()
+        let meta = Metadata::read(&path)
             .ok()
-            .filter(|entry| entry.is_file() && entry.len() <= 2 * 1024 * 1024)
-            .and_then(|_| File::open(sidecar).ok())
-            .and_then(|file| serde_json::from_reader::<_, Metadata>(BufReader::new(file)).ok())
+            .flatten()
             .filter(|meta| meta.columns.len() == channels)
-            .unwrap_or_else(|| Metadata {
-                project: id.clone(),
-                columns: (1..=channels)
-                    .map(|index| format!("channel_{index}"))
-                    .collect(),
-            });
+            .unwrap_or_else(|| Metadata::unnamed(id.clone(), channels));
+        let project = meta.project.clone();
+        // Early v3 archives used the same NaN for an absent update and an invalid sample.
+        let marked_updates = meta.stale_ms.is_some() || meta.replay.is_some() || channels == 1;
+        let replay = Replay::new(meta, channels)?;
         let info = SessionInfo {
             id,
-            project: meta.project,
-            columns: meta.columns,
+            project,
+            columns: replay.columns.clone(),
             started_ms: header.started_ms,
             duration,
             samples,
             size: 0,
             active: false,
         };
-        Ok(Self { info, reader })
+        Ok(Self {
+            info,
+            reader,
+            replay,
+            marked_updates,
+        })
     }
 
     fn seek_range(&mut self, from: f64) -> io::Result<u64> {
+        let start = self.find_sample(from)?;
+        self.replay.reset();
+        let lookback = self.replay.lookback_secs();
+        let first = if lookback > 0.0 && from > 0.0 {
+            self.find_sample((from - lookback).max(0.0))?
+        } else {
+            start
+        };
+        self.reader.seek_sample(first)?;
+        for _ in first..start {
+            self.next_sample()?;
+        }
+        Ok(start)
+    }
+
+    fn find_sample(&mut self, from: f64) -> io::Result<u64> {
         let mut low = 0;
         let mut high = self.info.samples;
         while low < high {
@@ -112,8 +129,18 @@ impl Session {
                 high = mid;
             }
         }
-        self.reader.seek_sample(low)?;
         Ok(low)
+    }
+
+    fn next_sample(&mut self) -> io::Result<Option<(f64, Vec<f64>)>> {
+        self.reader
+            .next_sample()?
+            .map(|(time, values)| {
+                self.replay
+                    .expand(time, values)
+                    .map(|values| (time, values))
+            })
+            .transpose()
     }
 }
 
@@ -147,18 +174,6 @@ fn io_error(error: io::Error) -> ApiError {
     (code, "无法读取会话文件".into())
 }
 
-fn directory(state: &AppState) -> Result<PathBuf, ApiError> {
-    state
-        .args
-        .history_dir
-        .clone()
-        .or_else(|| state.args.record_dir.clone())
-        .ok_or((
-            StatusCode::NOT_FOUND,
-            "启动服务时请指定 --record-dir 或 --history-dir".into(),
-        ))
-}
-
 async fn on_disk<T: Send + 'static>(
     run: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
 ) -> Result<T, ApiError> {
@@ -171,9 +186,21 @@ async fn on_disk<T: Send + 'static>(
 }
 
 pub async fn list(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
-    let directory = directory(&state)?;
-    let active = state.recording.lock().ok().and_then(|guard| guard.clone());
+    let directory = state.history_dir.clone();
+    let default_history = state.args.history_dir.is_none();
+    let recording = state.recording.clone();
     on_disk(move || {
+        let directory = match fs::canonicalize(directory) {
+            Ok(directory) => directory,
+            Err(error) if default_history && error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Json(Vec::new()));
+            }
+            Err(error) => return Err(io_error(error)),
+        };
+        let active = recording
+            .lock()
+            .ok()
+            .and_then(|guard| guard.active_path().map(Path::to_owned));
         let mut sessions: Vec<_> = fs::read_dir(&directory)
             .map_err(io_error)?
             .filter_map(Result::ok)
@@ -206,6 +233,8 @@ struct Row {
     index: u64,
     time: f64,
     values: Vec<f64>,
+    #[serde(skip)]
+    segments: Vec<u64>,
 }
 
 struct Bucket {
@@ -273,6 +302,35 @@ impl Bucket {
 struct View {
     rows: Vec<Arc<Row>>,
     source_rows: u64,
+    gaps: Vec<Vec<[f64; 2]>>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Continuity {
+    segment: u64,
+    expiry: Option<f64>,
+}
+
+fn retained_gaps(rows: &[Arc<Row>], columns: usize) -> Vec<Vec<[f64; 2]>> {
+    let mut last = vec![None; columns];
+    let mut gaps = vec![Vec::new(); columns];
+    for row in rows {
+        for (column, _) in row
+            .values
+            .iter()
+            .enumerate()
+            .filter(|(_, value)| value.is_finite())
+        {
+            let segment = row.segments[column];
+            if let Some((previous, from)) = last[column].replace((segment, row.time)) {
+                if previous != segment && from < row.time {
+                    // Even if decimation dropped the invalid row, these samples must not be joined.
+                    gaps[column].push([from, row.time]);
+                }
+            }
+        }
+    }
+    gaps
 }
 
 fn query_view(mut session: Session, from: f64, to: f64) -> io::Result<View> {
@@ -283,19 +341,33 @@ fn query_view(mut session: Session, from: f64, to: f64) -> io::Result<View> {
     let mut rows = Vec::new();
     let mut bucket = None::<(usize, Bucket)>;
     let mut source_rows = 0;
+    let mut continuity = vec![Continuity::default(); columns];
     for index in start..session.info.samples {
-        let Some((time, values)) = session.reader.next_sample()? else {
+        let Some((time, values)) = session.next_sample()? else {
             break;
         };
         if time > to {
             break;
         }
         source_rows += 1;
+        for (column, (&value, current)) in values.iter().zip(&mut continuity).enumerate() {
+            if value.is_finite() {
+                if current.segment == 0 || current.expiry.is_some_and(|expiry| time >= expiry) {
+                    current.segment = index + 1;
+                }
+                current.expiry = session.replay.expiry(column, time);
+            } else if value.to_bits() == INVALID.to_bits()
+                || session.marked_updates && value.to_bits() != UNCHANGED.to_bits()
+            {
+                *current = Continuity::default();
+            }
+        }
         let position = (((time - from) / width) as usize).min(bucket_count - 1);
         let row = Arc::new(Row {
             index,
             time,
             values,
+            segments: continuity.iter().map(|current| current.segment).collect(),
         });
         if let Some((current, bucket)) = &mut bucket {
             if *current == position {
@@ -310,7 +382,12 @@ fn query_view(mut session: Session, from: f64, to: f64) -> io::Result<View> {
     if let Some((_, bucket)) = bucket {
         bucket.finish(&mut rows);
     }
-    Ok(View { rows, source_rows })
+    let gaps = retained_gaps(&rows, columns);
+    Ok(View {
+        rows,
+        source_rows,
+        gaps,
+    })
 }
 
 pub async fn view(
@@ -318,7 +395,7 @@ pub async fn view(
     RoutePath(id): RoutePath<String>,
     Query(range): Query<Range>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let directory = directory(&state)?;
+    let directory = state.history_dir.clone();
     on_disk(move || {
         let session = Session::open(&directory, id).map_err(io_error)?;
         let (from, to) = range.bounds(session.info.duration)?;
@@ -332,7 +409,7 @@ pub async fn csv(
     RoutePath(id): RoutePath<String>,
     Query(range): Query<Range>,
 ) -> Result<Response, ApiError> {
-    let directory = directory(&state)?;
+    let directory = state.history_dir.clone();
     let (mut session, start, to) = on_disk(move || {
         let mut session = Session::open(&directory, id).map_err(io_error)?;
         let (from, to) = range.bounds(session.info.duration)?;
@@ -350,7 +427,7 @@ pub async fn csv(
         }
         chunk.push('\n');
         for _ in start..session.info.samples {
-            let result = session.reader.next_sample();
+            let result = session.next_sample();
             let (time, values) = match result {
                 Ok(Some(row)) if row.0 <= to => row,
                 Ok(_) => break,
@@ -429,20 +506,24 @@ fn require_local(state: &AppState, action: &str) -> Result<(), ApiError> {
 /// 一键清理：删除目录里所有已完成的会话，保留正在写入的那个。
 pub async fn cleanup(State(state): State<AppState>) -> Result<Json<Cleanup>, ApiError> {
     require_local(&state, "清理历史会话")?;
-    let directory = directory(&state)?;
-    let active = state.recording.lock().ok().and_then(|guard| guard.clone());
+    let directory = state.history_dir.clone();
+    let recording = state.recording.clone();
     on_disk(move || {
+        let directory = fs::canonicalize(directory).map_err(io_error)?;
         let mut deleted = 0;
         let mut failed = Vec::new();
         let mut skipped = None;
         for entry in fs::read_dir(&directory).map_err(io_error)? {
             let Ok(entry) = entry else { continue };
-            let name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
             if !name.to_ascii_lowercase().ends_with(".swave") {
                 continue;
             }
             let path = directory.join(&name);
-            if active.as_deref() == Some(path.as_path()) {
+            let active = recording.lock().map_err(|_| recording_state_error())?;
+            if active.active_path() == Some(path.as_path()) {
                 skipped = Some(name);
                 continue;
             }
@@ -470,11 +551,13 @@ pub async fn remove(
     RoutePath(id): RoutePath<String>,
 ) -> Result<StatusCode, ApiError> {
     require_local(&state, "删除会话")?;
-    let directory = directory(&state)?;
-    let active = state.recording.lock().ok().and_then(|guard| guard.clone());
+    let directory = state.history_dir.clone();
+    let recording = state.recording.clone();
     on_disk(move || {
+        let directory = fs::canonicalize(directory).map_err(io_error)?;
+        let active = recording.lock().map_err(|_| recording_state_error())?;
         let path = session_path(&directory, &id)?;
-        if active.as_deref() == Some(path.as_path()) {
+        if active.active_path() == Some(path.as_path()) {
             return Err((StatusCode::CONFLICT, "该会话正在录制，不能删除".into()));
         }
         fs::remove_file(&path).map_err(io_error)?;
@@ -485,29 +568,54 @@ pub async fn remove(
     .await
 }
 
-fn zip_session(path: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    use std::io::Write as _;
+fn recording_state_error() -> ApiError {
+    (StatusCode::INTERNAL_SERVER_ERROR, "录制状态不可用".into())
+}
 
-    let sidecar = path.with_extension("json");
-    let mut buffer = std::io::Cursor::new(Vec::new());
-    {
-        let mut zip = zip::ZipWriter::new(&mut buffer);
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
-        for file in [path.to_path_buf(), sidecar] {
-            if !file.is_file() {
-                continue;
+fn open_export_file(directory: &Path) -> io::Result<File> {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let serial = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = directory.join(format!(
+            ".station-export-{}-{serial}.tmp",
+            std::process::id()
+        ));
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(file) => {
+                // The open descriptor remains readable, and closing it releases the temporary ZIP.
+                fs::remove_file(path)?;
+                return Ok(file);
             }
-            let name = file
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "session.bin".into());
-            zip.start_file(name, options)?;
-            zip.write_all(&fs::read(&file)?)?;
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
         }
-        zip.finish()?;
     }
-    Ok(buffer.into_inner())
+}
+
+fn zip_session(output: File, sources: Vec<(String, File, u64)>) -> io::Result<File> {
+    let mut zip = zip::ZipWriter::new(output);
+    for (name, file, size) in sources {
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            // Leave room for deflate overhead near the ZIP32 threshold.
+            .large_file(size >= u64::from(u32::MAX) - 16 * 1024 * 1024);
+        zip.start_file(name, options)?;
+        if io::copy(&mut file.take(size), &mut zip)? != size {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "会话文件在导出过程中被截短",
+            ));
+        }
+    }
+    let mut file = zip.finish()?;
+    file.rewind()?;
+    Ok(file)
 }
 
 /// 导出会话：`.swave` 和同名 JSON 打包成 zip，浏览器按附件下载。
@@ -515,11 +623,54 @@ pub async fn export(
     State(state): State<AppState>,
     RoutePath(id): RoutePath<String>,
 ) -> Result<Response, ApiError> {
-    let directory = directory(&state)?;
+    let directory = state.history_dir.clone();
+    let recording = state.recording.clone();
     let name = id.clone();
-    let bytes = on_disk(move || {
-        let path = session_path(&directory, &name)?;
-        zip_session(&path).map_err(|error| {
+    let (file, length) = on_disk(move || {
+        let sources = {
+            // Open both files before a simultaneous history cleanup can unlink either one.
+            let _recording = recording.lock().map_err(|_| recording_state_error())?;
+            let path = session_path(&directory, &name)?;
+            let samples = File::open(&path).map_err(io_error)?;
+            let size = samples.metadata().map_err(io_error)?.len();
+            let mut sources = vec![(name, samples, size)];
+            let sidecar = path.with_extension("json");
+            match sidecar.symlink_metadata() {
+                Ok(meta) if meta.is_file() => {
+                    let metadata = File::open(&sidecar).map_err(io_error)?;
+                    sources.push((
+                        sidecar.file_name().unwrap().to_string_lossy().into_owned(),
+                        metadata,
+                        meta.len(),
+                    ));
+                }
+                Ok(_) => {
+                    return Err(io_error(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "无效的会话元数据文件",
+                    )))
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io_error(error)),
+            }
+            sources
+        };
+        let build = || -> io::Result<(File, u64)> {
+            let output = open_export_file(&directory).or_else(|error| {
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+                ) {
+                    open_export_file(&std::env::temp_dir())
+                } else {
+                    Err(error)
+                }
+            })?;
+            let file = zip_session(output, sources)?;
+            let length = file.metadata()?.len();
+            Ok((file, length))
+        };
+        build().map_err(|error| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("打包会话失败：{error}"),
@@ -529,6 +680,13 @@ pub async fn export(
     .await?;
     let disposition = HeaderValue::from_str(&format!("attachment; filename=\"{id}.zip\""))
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "无效的会话文件名".into()))?;
+    let stream =
+        futures_util::stream::try_unfold(tokio::fs::File::from_std(file), |mut file| async move {
+            let mut buffer = vec![0; 64 * 1024];
+            let read = file.read(&mut buffer).await?;
+            buffer.truncate(read);
+            Ok::<_, io::Error>((read != 0).then(|| (Bytes::from(buffer), file)))
+        });
     Ok((
         [
             (
@@ -536,8 +694,9 @@ pub async fn export(
                 HeaderValue::from_static("application/zip"),
             ),
             (header::CONTENT_DISPOSITION, disposition),
+            (header::CONTENT_LENGTH, HeaderValue::from(length)),
         ],
-        bytes,
+        Body::from_stream(stream),
     )
         .into_response())
 }

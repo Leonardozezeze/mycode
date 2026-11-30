@@ -27,11 +27,74 @@ pub enum SignalSource {
     CanopenTpdo,
     /// 由上位机轮询 SDO 读取
     CanopenSdo,
+    /// 由两路已换算的信号计算
+    Derived,
 }
 
 impl SignalSource {
     pub fn is_canopen(self) -> bool {
         matches!(self, Self::CanopenTpdo | Self::CanopenSdo)
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, TS)]
+#[ts(export, export_to = "../../../web/src/bindings/")]
+#[serde(rename_all = "camelCase")]
+pub enum DerivedOperation {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    AbsoluteDifference,
+}
+
+impl DerivedOperation {
+    fn requires_matching_units(self) -> bool {
+        matches!(self, Self::Add | Self::Subtract | Self::AbsoluteDifference)
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, TS)]
+#[ts(export, export_to = "../../../web/src/bindings/")]
+#[serde(untagged)]
+pub enum DerivedOperand {
+    Signal(String),
+    Constant {
+        value: f64,
+        #[serde(default)]
+        unit: String,
+    },
+}
+
+impl DerivedOperand {
+    pub fn signal_id(&self) -> Option<&str> {
+        match self {
+            Self::Signal(id) => Some(id),
+            Self::Constant { .. } => None,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, TS)]
+#[ts(export, export_to = "../../../web/src/bindings/")]
+#[serde(rename_all = "camelCase")]
+pub struct DerivedSignal {
+    #[serde(alias = "leftSignalId")]
+    pub left: DerivedOperand,
+    #[serde(alias = "rightSignalId")]
+    pub right: DerivedOperand,
+    pub operation: DerivedOperation,
+    #[serde(default = "default_max_skew_ms")]
+    pub max_skew_ms: u32,
+}
+
+pub const fn default_max_skew_ms() -> u32 {
+    100
+}
+
+impl DerivedSignal {
+    pub fn uses(&self, signal_id: &str) -> bool {
+        self.left.signal_id() == Some(signal_id) || self.right.signal_id() == Some(signal_id)
     }
 }
 
@@ -180,6 +243,9 @@ pub struct SignalDefinition {
     #[serde(default)]
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub value_map: Vec<ValueMapping>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub derived: Option<DerivedSignal>,
 }
 
 impl SignalAddress {
@@ -221,6 +287,7 @@ impl Default for SignalDefinition {
             visible: default_true(),
             recorded: default_true(),
             value_map: Vec::new(),
+            derived: None,
         }
     }
 }
@@ -330,6 +397,7 @@ pub fn source_name(source: SignalSource) -> &'static str {
     match source {
         SignalSource::CanopenTpdo => "CANopen TPDO",
         SignalSource::CanopenSdo => "CANopen SDO",
+        SignalSource::Derived => "派生信号",
         SignalSource::None => "手工通道",
     }
 }
@@ -391,7 +459,7 @@ pub struct CommandDefinition {
     pub id: String,
     pub label: String,
     pub kind: CommandKind,
-    /// 0 表示跟随控制台当前选中的节点
+    /// 设备指令的固定目标节点。旧配置中的 0 需要重新指定。
     #[serde(with = "hex2")]
     #[ts(type = "string")]
     pub node: u8,
@@ -535,7 +603,7 @@ impl ProjectConfig {
             }
         }
         self.prune();
-        Ok(())
+        self.validate()
     }
 
     pub fn to_json_pretty(&self) -> Result<String, String> {
@@ -632,8 +700,17 @@ impl ProjectConfig {
         id
     }
 
-    /// 删除信号，同时清掉图表曲线和状态卡里的引用。
+    /// 删除信号，同时清掉图表曲线和状态卡里的引用。被派生信号引用时返回 false。
     pub fn remove_signal(&mut self, id: &str) -> bool {
+        if self.signals.iter().any(|signal| {
+            signal.source == SignalSource::Derived
+                && signal
+                    .derived
+                    .as_ref()
+                    .is_some_and(|derived| derived.uses(id))
+        }) {
+            return false;
+        }
         let before = self.signals.len();
         self.signals.retain(|s| s.id != id);
         if self.signals.len() == before {
@@ -650,6 +727,19 @@ impl ProjectConfig {
 
     /// 校验配置自洽性。手工编辑过的文件在保存前必须过这一关。
     pub fn validate(&self) -> Result<(), String> {
+        for command in &self.commands {
+            if command.node > 127 {
+                return Err(format!("指令 {} 的节点 ID 必须在 0–127 之间", command.id));
+            }
+        }
+        for device in &self.devices {
+            if !(1..=127).contains(&device.node) {
+                return Err(format!(
+                    "设备 {} 的节点 ID 必须在 1–127 之间",
+                    device.device
+                ));
+            }
+        }
         let mut seen = std::collections::HashSet::new();
         for signal in &self.signals {
             if signal.id.is_empty() {
@@ -663,6 +753,11 @@ impl ProjectConfig {
                     "信号 {} 的来源是 CANopen，但对象地址无效",
                     signal.name
                 ));
+            }
+            if signal.source == SignalSource::Derived {
+                self.validate_derived(signal)?;
+            } else if signal.derived.is_some() {
+                return Err(format!("信号 {} 的来源需要设为派生信号", signal.name));
             }
         }
         // 未归档的信号没有通道号，采集回调送不到它，曲线会永远空白。
@@ -685,6 +780,52 @@ impl ProjectConfig {
             if !card.signal_id.is_empty() {
                 check(format!("状态卡 {}", card.title), &card.signal_id)?;
             }
+        }
+        Ok(())
+    }
+
+    fn validate_derived(&self, signal: &SignalDefinition) -> Result<(), String> {
+        let derived = signal
+            .derived
+            .as_ref()
+            .ok_or_else(|| format!("派生信号 {} 缺少运算配置", signal.name))?;
+        let left_id = derived.left.signal_id();
+        let right_id = derived.right.signal_id();
+        if left_id.is_none() && right_id.is_none() {
+            return Err(format!("派生信号 {} 至少需要一路 TPDO 信号", signal.name));
+        }
+        if left_id == right_id {
+            return Err(format!("派生信号 {} 需要选择两路不同的信号", signal.name));
+        }
+        let input_unit = |operand: &'_ DerivedOperand| -> Result<String, String> {
+            match operand {
+                DerivedOperand::Signal(id) => self
+                    .signal(id)
+                    .filter(|input| input.source == SignalSource::CanopenTpdo)
+                    .map(|input| input.unit.trim().to_owned())
+                    .ok_or_else(|| {
+                        format!(
+                            "派生信号 {} 的输入 {id} 必须是已配置的 TPDO 信号",
+                            signal.name
+                        )
+                    }),
+                DerivedOperand::Constant { value, unit } if value.is_finite() => {
+                    Ok(unit.trim().to_owned())
+                }
+                DerivedOperand::Constant { .. } => {
+                    Err(format!("派生信号 {} 需要填写有限的常数", signal.name))
+                }
+            }
+        };
+        let left = input_unit(&derived.left)?;
+        let right = input_unit(&derived.right)?;
+        let implicit_constant_unit =
+            left_id.is_none() && left.is_empty() || right_id.is_none() && right.is_empty();
+        if derived.operation.requires_matching_units() && left != right && !implicit_constant_unit {
+            return Err(format!(
+                "派生信号 {} 的加法、减法和绝对差须使用相同单位",
+                signal.name
+            ));
         }
         Ok(())
     }
@@ -724,7 +865,7 @@ macro_rules! hex_serde_module {
             }
 
             pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<$ty, D::Error> {
-                heximpl::deserialize::<D, u32>(d).map(|v| v as $ty)
+                heximpl::deserialize(d)
             }
         }
     };
@@ -748,6 +889,7 @@ mod tests {
                 unit: "%".into(),
                 key: "impurity_rate".into(),
                 source: SignalSource::CanopenTpdo,
+                derived: None,
                 address: SignalAddress {
                     node: 5,
                     pdo: 0,
@@ -826,6 +968,25 @@ mod tests {
     }
 
     #[test]
+    fn rejects_out_of_range_canopen_addresses_without_wrapping() {
+        for (node, index) in [
+            (r#""0x110""#, "8192"),
+            ("272", "8192"),
+            ("4294967312", "8192"),
+            ("-1", "8192"),
+            ("128", "8192"),
+            ("127", r#""0x12000""#),
+            ("127", "73728"),
+            ("127", "-1"),
+        ] {
+            let json = format!(
+                r#"{{"format":1,"commands":[{{"id":"write","kind":"sdoWrite","node":{node},"index":{index}}}]}}"#
+            );
+            assert!(ProjectConfig::from_json(&json).is_err(), "{json}");
+        }
+    }
+
+    #[test]
     fn round_trip_preserves_everything() {
         let original = minimal();
         let text = original.to_json_pretty().unwrap();
@@ -863,6 +1024,46 @@ mod tests {
         let json = format!(r#"{{"format":{}}}"#, CURRENT_FORMAT + 1);
         let err = ProjectConfig::from_json(&json).unwrap_err();
         assert!(err.contains("不受支持"), "{err}");
+    }
+
+    #[test]
+    fn derived_inputs_must_exist_be_distinct_and_have_compatible_units() {
+        let json = r#"{
+            "format":1,
+            "signals":[
+                {"id":"left", "unit":"rpm", "source":"canopenTpdo", "address":{"index":"0x2000","bits":16}},
+                {"id":"right", "unit":"rpm", "source":"canopenTpdo", "address":{"index":"0x2001","bits":16}},
+                {"id":"difference", "source":"derived", "derived":{"leftSignalId":"left","rightSignalId":"right","operation":"subtract"}}
+            ]
+        }"#;
+        let mut config = ProjectConfig::from_json(json).unwrap();
+        assert_eq!(config.signals[2].derived.as_ref().unwrap().max_skew_ms, 100);
+        assert!(!config.remove_signal("right"));
+        assert_eq!(
+            ProjectConfig::from_json(&config.to_json_pretty().unwrap()).unwrap(),
+            config
+        );
+
+        config.signals[1].unit = "Nm".into();
+        for operation in [
+            DerivedOperation::Add,
+            DerivedOperation::Subtract,
+            DerivedOperation::AbsoluteDifference,
+        ] {
+            config.signals[2].derived.as_mut().unwrap().operation = operation;
+            assert!(config.validate().unwrap_err().contains("相同单位"));
+        }
+        for operation in [DerivedOperation::Multiply, DerivedOperation::Divide] {
+            config.signals[2].derived.as_mut().unwrap().operation = operation;
+            assert!(config.validate().is_ok());
+        }
+        config.signals[2].derived.as_mut().unwrap().right = DerivedOperand::Signal("left".into());
+        assert!(config.validate().unwrap_err().contains("两路不同"));
+        for invalid in ["missing", "difference"] {
+            config.signals[2].derived.as_mut().unwrap().right =
+                DerivedOperand::Signal(invalid.into());
+            assert!(config.validate().unwrap_err().contains("已配置的 TPDO"));
+        }
     }
 
     #[test]

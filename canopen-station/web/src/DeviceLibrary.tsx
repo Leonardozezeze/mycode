@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { ActionButton } from './Controls'
 
 interface Device {
   id: string
@@ -30,12 +31,23 @@ interface Library {
 
 interface NetworkNode {
   node: number
+  generation: number
   state: string
   online: boolean
+  vendorId?: number
+  productCode?: number
 }
 
 interface Network {
+  interface: string | null
   nodes: NetworkNode[]
+}
+
+interface DetectedDevice {
+  name: string | null
+  deviceType: number | null
+  deviceId?: string
+  deviceName?: string
 }
 
 const hex = (value: number, width = 2) => value.toString(16).toUpperCase().padStart(width, '0')
@@ -58,13 +70,23 @@ function identity(device: Device) {
 
 export function DeviceLibrary({ interfaceName }: { interfaceName: string | null }) {
   const [library, setLibrary] = useState<Library>({ devices: [], bindings: [] })
-  const [nodes, setNodes] = useState<NetworkNode[]>([])
+  const [network, setNetwork] = useState<Network | null>(null)
+  const [importNode, setImportNode] = useState('')
   const [node, setNode] = useState('')
   const [device, setDevice] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [loadError, setLoadError] = useState('')
   const [notice, setNotice] = useState('')
   const [edit, setEdit] = useState<{ id: string; name: string; note: string } | null>(null)
+  const edsFileInput = useRef<HTMLInputElement>(null)
+  const archiveFileInput = useRef<HTMLInputElement>(null)
+  const nodes = interfaceName && network?.interface === interfaceName ? network.nodes : []
+  const importCandidates = nodes.filter((item) => item.online &&
+    !library.bindings.some((binding) => binding.interface === interfaceName && binding.node === item.node) &&
+    !(item.vendorId && item.productCode && library.devices.some((device) =>
+      device.vendorId === item.vendorId && device.productCode === item.productCode)))
+  const importTarget = importCandidates.find((item) => String(item.node) === importNode)
 
   async function load() {
     try {
@@ -75,16 +97,14 @@ export function DeviceLibrary({ interfaceName }: { interfaceName: string | null 
       if (!libraryResponse.ok) throw new Error(await libraryResponse.text())
       const data = await libraryResponse.json() as Library
       setLibrary(data)
-      if (networkResponse.ok) {
-        const network = await networkResponse.json() as Network
-        setNodes(network.nodes)
-      }
+      setNetwork(networkResponse.ok ? await networkResponse.json() as Network : null)
       setDevice((current) => current && data.devices.some((item) => item.id === current)
         ? current
         : data.devices[0]?.id ?? '')
-      setError('')
+      setLoadError('')
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause))
+      setNetwork(null)
+      setLoadError(cause instanceof Error ? cause.message : String(cause))
     }
   }
 
@@ -132,6 +152,37 @@ export function DeviceLibrary({ interfaceName }: { interfaceName: string | null 
     }
   }
 
+  function importFromBus() {
+    if (!interfaceName || !importTarget) return
+    const { node, generation } = importTarget
+    const target = { node, interface: interfaceName, generation }
+    void action(async () => {
+      const response = await fetch('/api/canopen/node/info', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(target),
+      })
+      if (!response.ok) throw new Error(await response.text())
+      const detected = await response.json() as DetectedDevice
+      if (detected.deviceId) {
+        return `节点 0x${hex(node)} 已匹配设备「${detected.deviceName ?? detected.deviceId}」`
+      }
+      const created = await fetch('/api/devices', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...target,
+          name: detected.name || `节点 0x${hex(node)}`,
+          deviceType: detected.deviceType,
+        }),
+      })
+      if (!created.ok) throw new Error(await created.text())
+      const device = await created.json() as Device
+      setImportNode('')
+      return `已从节点 0x${hex(node)} 导入设备「${device.name}」`
+    })
+  }
+
   function importEds(file: File, deviceId?: string) {
     void (async () => {
       let text: string
@@ -157,7 +208,7 @@ export function DeviceLibrary({ interfaceName }: { interfaceName: string | null 
   }
 
   function importArchive(file: File) {
-    if (!window.confirm('导入设备库会替换当前设备档案、节点绑定和 EDS，确定继续？')) return
+    if (!window.confirm('恢复设备库会替换当前设备档案、节点绑定和 EDS，确定继续？')) return
     void (async () => {
       let data: ArrayBuffer
       try {
@@ -250,55 +301,73 @@ export function DeviceLibrary({ interfaceName }: { interfaceName: string | null 
         <h2>设备库</h2>
         {interfaceName && <span className="hint">当前接口 {interfaceName}</span>}
       </div>
-      <div className="project-actions">
-        <label>节点
-          <input className="device-node-input" list="device-library-nodes" value={node}
-            disabled={busy} placeholder="0x10"
-            onChange={(event) => setNode(event.target.value)} />
-        </label>
-        <datalist id="device-library-nodes">
-          {nodes.map((item) => (
-            <option key={item.node} value={`0x${hex(item.node)}`}>
-              {item.state}{item.online ? '' : ' · 超时'}
-            </option>
-          ))}
-        </datalist>
-        <label>设备
-          <select value={device} disabled={busy || library.devices.length === 0}
-            onChange={(event) => setDevice(event.target.value)}>
-            <option value="" disabled>选择设备</option>
-            {library.devices.map((item) => (
-              <option key={item.id} value={item.id}>{item.name}（{item.id}）</option>
+      <div className="project-actions device-import-actions">
+        <label>未入库节点
+          <select value={importTarget ? String(importTarget.node) : ''} disabled={busy || importCandidates.length === 0}
+            onChange={(event) => setImportNode(event.target.value)}>
+            <option value="">{
+              !interfaceName ? '请先连接 CAN' : importCandidates.length === 0 ? '暂无可导入节点' : '选择在线节点'
+            }</option>
+            {importCandidates.map((item) => (
+              <option key={item.node} value={item.node}>0x{hex(item.node)} · {item.state}</option>
             ))}
           </select>
         </label>
-        <button type="button" disabled={busy || parseNode(node) === null || !device} onClick={bind}>绑定</button>
-        <button type="button" disabled={busy} onClick={() => void load()}>刷新</button>
-        <span className="hint">节点可手动输入，未上线也能绑定</span>
-        <label className="file-link">导入 EDS（新设备）
-          <input type="file" accept=".eds" disabled={busy} hidden
-            onChange={(event) => {
-              const file = event.currentTarget.files?.[0]
-              event.currentTarget.value = ''
-              if (file) importEds(file)
-            }} />
-        </label>
-        <button type="button" disabled={busy}
-          onClick={() => window.location.assign('/api/devices/archive')}>导出设备库（zip）</button>
-        <label className="file-link">导入设备库（zip）
-          <input type="file" accept=".zip,application/zip" disabled={busy} hidden
-            onChange={(event) => {
-              const file = event.currentTarget.files?.[0]
-              event.currentTarget.value = ''
-              if (file) importArchive(file)
-            }} />
-        </label>
+        <ActionButton icon="add" tone="primary" disabled={busy || !importTarget} onClick={importFromBus}>
+          从总线导入
+        </ActionButton>
+        <ActionButton disabled={busy} onClick={() => edsFileInput.current?.click()}>导入 EDS</ActionButton>
+        <input ref={edsFileInput} type="file" accept=".eds" disabled={busy} hidden
+          onChange={(event) => {
+            const file = event.currentTarget.files?.[0]
+            event.currentTarget.value = ''
+            if (file) importEds(file)
+          }} />
+        <ActionButton icon="refresh" disabled={busy} onClick={() => void load()}>刷新</ActionButton>
+        <ActionButton icon="download" disabled={busy}
+          onClick={() => window.location.assign('/api/devices/archive')}>导出设备库（zip）</ActionButton>
+        <ActionButton icon="upload" disabled={busy}
+          onClick={() => archiveFileInput.current?.click()}>恢复设备库（zip）</ActionButton>
+        <input ref={archiveFileInput} type="file" accept=".zip,application/zip" disabled={busy} hidden
+          onChange={(event) => {
+            const file = event.currentTarget.files?.[0]
+            event.currentTarget.value = ''
+            if (file) importArchive(file)
+          }} />
       </div>
-      {error && <p role="alert">{error}</p>}
+      <details className="device-binding-editor">
+        <summary>手动绑定</summary>
+        <div className="project-actions">
+          <label>节点
+            <input className="device-node-input" list="device-library-nodes" value={node}
+              disabled={busy} placeholder="0x10"
+              onChange={(event) => setNode(event.target.value)} />
+          </label>
+          <datalist id="device-library-nodes">
+            {nodes.map((item) => (
+              <option key={item.node} value={`0x${hex(item.node)}`}>
+                {item.state}{item.online ? '' : ' · 超时'}
+              </option>
+            ))}
+          </datalist>
+          <label>设备
+            <select value={device} disabled={busy || library.devices.length === 0}
+              onChange={(event) => setDevice(event.target.value)}>
+              <option value="" disabled>选择设备</option>
+              {library.devices.map((item) => (
+                <option key={item.id} value={item.id}>{item.name}（{item.id}）</option>
+              ))}
+            </select>
+          </label>
+          <ActionButton disabled={busy || parseNode(node) === null || !device} onClick={bind}>绑定</ActionButton>
+          <span className="hint">节点可手动输入，未上线也能绑定</span>
+        </div>
+      </details>
+      {(error || loadError) && <p role="alert">{error || loadError}</p>}
       {notice && !busy && <p role="status">{notice}</p>}
       {library.devices.length === 0 && (
         <p className="hint">
-          设备库为空。先在「CANopen 控制台」给节点点「存入设备库」，或在对象字典里「更新 EDS」。
+          设备库为空。可以从在线节点导入，也可以上传 EDS 建档。
         </p>
       )}
       {library.devices.length > 0 && (

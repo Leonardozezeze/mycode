@@ -11,6 +11,11 @@
       "node": "0x10",
       "device": "CANopen Virtual Sensor",
       "note": ""
+    },
+    {
+      "node": "0x12",
+      "device": "YTCH CANopen servo drive",
+      "note": ""
     }
   ],
   "signals": [
@@ -96,26 +101,101 @@
       "aggregate": "latest",
       "useValueMap": true,
       "showUnit": true
+    },
+    {
+      "id": "card-1",
+      "title": "平均破碎率",
+      "signalId": "sig-crush",
+      "aggregate": "average",
+      "useValueMap": true,
+      "showUnit": true
     }
   ],
   "commands": [
     {
-      "id": "read-device-type",
-      "label": "读取设备类型",
+      "id": "ytch-12-read-status",
+      "label": "YTCH · 读状态字",
       "kind": "sdoRead",
-      "node": "0x10",
-      "index": "0x1000",
-      "subindex": 0,
-      "valueText": "",
-      "pdoNumber": 0,
-      "fieldValues": [],
-      "nmtCommand": 0,
-      "syncPeriodMs": 100,
-      "syncOverflow": 0,
-      "payload": "",
+      "node": "0x12",
+      "index": "0x6041"
+    },
+    {
+      "id": "ytch-12-read-mode",
+      "label": "YTCH · 读当前模式",
+      "kind": "sdoRead",
+      "node": "0x12",
+      "index": "0x6061"
+    },
+    {
+      "id": "ytch-12-read-speed",
+      "label": "YTCH · 读实际速度",
+      "kind": "sdoRead",
+      "node": "0x12",
+      "index": "0x2028"
+    },
+    {
+      "id": "ytch-12-read-position",
+      "label": "YTCH · 读实际位置",
+      "kind": "sdoRead",
+      "node": "0x12",
+      "index": "0x6064"
+    },
+    {
+      "id": "ytch-12-start",
+      "label": "YTCH · NMT 启动节点",
+      "kind": "nmt",
+      "node": "0x12",
+      "nmtCommand": 1,
+      "requireConfirm": true,
+      "confirmText": "将节点 0x12 切换到 NMT 运行状态。"
+    },
+    {
+      "id": "ytch-12-velocity-mode",
+      "label": "YTCH · 切换速度模式",
+      "kind": "sdoWrite",
+      "node": "0x12",
+      "index": "0x6060",
+      "valueText": "03",
+      "requireConfirm": true,
+      "confirmText": "将节点 0x12 的模式设为轮廓速度模式（3）。切换后可用「读当前模式」确认生效。"
+    },
+    {
+      "id": "ytch-12-position-mode",
+      "label": "YTCH · 切换位置模式",
+      "kind": "sdoWrite",
+      "node": "0x12",
+      "index": "0x6060",
+      "valueText": "01",
+      "requireConfirm": true,
+      "confirmText": "将节点 0x12 的模式设为轮廓位置模式（1）。切换后可用「读当前模式」确认生效。"
+    },
+    {
+      "id": "ytch-12-enable",
+      "label": "YTCH · 使能驱动",
+      "kind": "uartText",
+      "payload": "motor 0x12 enable",
       "appendNewline": true,
-      "requireConfirm": false,
-      "confirmText": ""
+      "requireConfirm": true,
+      "confirmText": "通过 STM32 串口执行节点 0x12 的完整使能流程。固件可能复位现有故障，随后使能驱动。请先确认目标值及设备可安全运动，结果见 UART 终端。"
+    },
+    {
+      "id": "ytch-12-zero-speed",
+      "label": "YTCH · 目标速度设为 0",
+      "kind": "uartText",
+      "payload": "motor 0x12 speed 0",
+      "appendNewline": true,
+      "requireConfirm": true,
+      "confirmText": "固件会检查节点 0x12 处于速度模式后再写入目标速度 0。执行结果见 UART 终端。"
+    },
+    {
+      "id": "ytch-12-disable",
+      "label": "YTCH · 撤使能",
+      "kind": "sdoWrite",
+      "node": "0x12",
+      "index": "0x6040",
+      "valueText": "00 00",
+      "requireConfirm": true,
+      "confirmText": "向节点 0x12 写入控制字 0x0000，撤销驱动使能，电机可能失去保持力。"
     }
   ]
 }

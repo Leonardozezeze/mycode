@@ -1,10 +1,13 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { mergeDictionary, ObjectDictionary, type DictionaryDevice, type ObjectEntry } from './ObjectDictionary'
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { CanControls } from './CanControls'
+import { ActionButton } from './Controls'
+import { accessLabel, mergeDictionary, ObjectDictionary, type DictionaryDevice, type ObjectEntry } from './ObjectDictionary'
 import { NMT_MODES, nmtLabel } from './nmt'
+import { PdoMappings, type MappingView, type PdoMapping } from './PdoMappings'
 import type { FieldBinding, Project } from './station'
 
 interface Network {
-  nodes: { node: number; state: string; online: boolean; periodMs: number | null; note: string | null }[]
+  nodes: { node: number; generation: number; state: string; online: boolean; periodMs: number | null; note: string | null }[]
   emergencies: { node: number; timeMs: number; code: number; register: number; vendor: number[] }[]
   heartbeatTimeoutMs: number
 }
@@ -14,25 +17,15 @@ interface ReadResult {
   value: string | null
 }
 
-interface Tpdo {
-  rawCobId: number
-  fields: { index: number; subindex: number; offset: number; bits: number }[]
-}
-
-interface MappingView extends Tpdo {
-  node: number
-  pdo: number
-  direction: 'tpdo' | 'rpdo'
-}
-
 interface MappingSet {
   node: number
   direction: 'tpdo' | 'rpdo'
-  results: { pdo: number; mapping?: Tpdo; error?: string }[]
+  results: { pdo: number; mapping?: PdoMapping; error?: string }[]
 }
 
 interface NodeInfo {
   node: number
+  generation: number | null
   name: string | null
   deviceType: number | null
   vendorId: number | null
@@ -51,6 +44,7 @@ interface DictionaryView {
 
 interface ExpectedDevice {
   node: number
+  generation?: number
   device: string
   deviceName?: string
   note: string
@@ -106,10 +100,11 @@ function statusDetail(item: ExpectedDevice) {
   }
 }
 
-type InfoState =
+type InfoState = { generation: number } & (
   | { status: 'loading' }
   | { status: 'ok'; data: NodeInfo }
   | { status: 'error'; message: string }
+)
 
 const TYPES = [
   [7, 'UNSIGNED32'], [5, 'UNSIGNED8'], [6, 'UNSIGNED16'],
@@ -163,11 +158,14 @@ export function Diagnostics({ project, node, setNode, onBind, canInterface, revi
   const [writeText, setWriteText] = useState('')
   const [written, setWritten] = useState('')
   const [direction, setDirection] = useState<'tpdo' | 'rpdo'>('tpdo')
-  const [pdo, setPdo] = useState(1)
+  const [pdo, setPdo] = useState('1')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [value, setValue] = useState<(ReadResult & { address: string; node: number }) | null>(null)
   const [mappings, setMappings] = useState<MappingView[]>([])
+  const [mappingPending, setMappingPending] = useState(false)
+  const [mappingError, setMappingError] = useState('')
+  const sdoEditor = useRef<HTMLElement>(null)
   const [nodeFilter, setNodeFilter] = useState('')
   const [noteEdit, setNoteEdit] = useState<{ node: number; text: string } | null>(null)
   const [noteBusy, setNoteBusy] = useState(false)
@@ -176,21 +174,38 @@ export function Diagnostics({ project, node, setNode, onBind, canInterface, revi
   // 设备回过 abort 0x06020000 的条目：节点:索引:子索引，之后禁止写入。
   const [unsupported, setUnsupported] = useState<Set<string>>(new Set())
   const [nodeInfo, setNodeInfo] = useState<Record<number, InfoState>>({})
-  const [dictionary, setDictionary] = useState<DictionaryView | null>(null)
+  const [dictionary, setDictionary] = useState<(DictionaryView & { node: number; generation: number | undefined }) | null>(null)
+  const dictionaryRequest = useRef(0)
   const [dictionaryError, setDictionaryError] = useState('')
   const [dictionaryNotice, setDictionaryNotice] = useState('')
-  const [expected, setExpected] = useState<ExpectedDevice[]>([])
+  const [expectedResponse, setExpected] = useState<ExpectedDevice[]>([])
   const [expectedError, setExpectedError] = useState('')
-  const requested = useRef(new Set<number>())
   const fetching = useRef(false)
+  const networkNodes = new Map(network?.nodes.map((item) => [item.node, item]))
+  const infoFor = (target: number) => {
+    const info = nodeInfo[target]
+    return info && info.generation === networkNodes.get(target)?.generation ? info : undefined
+  }
 
   const nodeNumber = Number(node.trim())
-  const infoStatus = nodeInfo[nodeNumber]?.status
-  const entries = mergeDictionary(dictionary?.entries)
+  const infoStatus = infoFor(nodeNumber)?.status
+  const nodeGeneration = networkNodes.get(nodeNumber)?.generation
+  const currentDictionary = dictionary?.node === nodeNumber && dictionary.generation === nodeGeneration ? dictionary : null
+  const entries = useMemo(() => mergeDictionary(currentDictionary?.entries), [currentDictionary])
+  const visibleMappings = useMemo(() => mappings.filter((mapping) => mapping.node === nodeNumber &&
+    mapping.generation === nodeGeneration && mapping.direction === direction), [mappings, nodeNumber, nodeGeneration, direction])
+  const pdoNumber = Number(pdo)
+  const expected = expectedResponse.map((item): ExpectedDevice => {
+    const current = networkNodes.get(item.node)
+    if (!current || item.status === 'missing' ||
+      (item.generation === current.generation && item.online === current.online)) return item
+    return { ...item, online: current.online, status: current.online ? 'unknown' : 'offline',
+      actualVendorId: undefined, actualProductCode: undefined }
+  })
   const expectedByNode = new Map(expected.map((item) => [item.node, item]))
   const object = entries.find((entry) => entry.index === Number(index) && entry.subindex === Number(subindex))
   const readAllowed = object?.access !== 'wo'
-  const currentKey = `${nodeNumber}:${Number(index)}:${Number(subindex)}`
+  const currentKey = `${nodeNumber}:${nodeGeneration}:${Number(index)}:${Number(subindex)}`
   // 设备明确说过“对象不存在”的条目，不再允许写。
   const missingObject = unsupported.has(currentKey)
   const writeAllowed = object?.access !== 'ro' && object?.access !== 'const' && !missingObject
@@ -208,11 +223,20 @@ export function Diagnostics({ project, node, setNode, onBind, canInterface, revi
     clearObjectResult()
   }
 
+  function selectNode(target: number) {
+    editAddress(setNode, `0x${hex(target)}`)
+    setMappingError('')
+  }
+
   function selectObject(entry: ObjectEntry) {
     setIndex(`0x${hex(entry.index, 4)}`)
     setSubindex(String(entry.subindex))
     setDataType(TYPES.some(([code]) => code === entry.dataType) ? String(entry.dataType) : '')
     clearObjectResult()
+    window.requestAnimationFrame(() => {
+      sdoEditor.current?.focus({ preventScroll: true })
+      sdoEditor.current?.scrollIntoView({ block: 'nearest' })
+    })
   }
 
   useEffect(() => {
@@ -246,27 +270,31 @@ export function Diagnostics({ project, node, setNode, onBind, canInterface, revi
   // 逐个节点读设备信息；同一时刻只发一个 SDO，避免互相抢锁。
   useEffect(() => {
     if (!canInterface || busy || !network || fetching.current) return
-    const target = network.nodes.find((item) => item.online && !requested.current.has(item.node))
+    const target = network.nodes.find((item) => item.online && item.state !== '启动' &&
+      nodeInfo[item.node]?.generation !== item.generation)
     if (!target) return
-    requested.current.add(target.node)
+    const { node, generation } = target
     fetching.current = true
-    setNodeInfo((current) => ({ ...current, [target.node]: { status: 'loading' } }))
+    setNodeInfo((current) => ({ ...current, [node]: { generation, status: 'loading' } }))
     void (async () => {
       try {
-        const data = await request<NodeInfo>('/api/canopen/node/info', { node: target.node })
-        setNodeInfo((current) => ({ ...current, [target.node]: { status: 'ok', data } }))
+        const data = await request<NodeInfo>('/api/canopen/node/info', { node })
+        if (data.generation !== generation) throw new Error('节点已重启或重新上线')
+        setNodeInfo((current) => ({ ...current, [node]: { generation, status: 'ok', data } }))
       } catch (cause) {
         setNodeInfo((current) => ({
           ...current,
-          [target.node]: { status: 'error', message: cause instanceof Error ? cause.message : String(cause) },
+          [node]: { generation, status: 'error', message: cause instanceof Error ? cause.message : String(cause) },
         }))
       } finally {
         fetching.current = false
       }
     })()
-  }, [network, canInterface, busy])
+  }, [network, canInterface, busy, nodeInfo])
 
   async function refreshDictionary() {
+    const requestId = ++dictionaryRequest.current
+    setDictionaryError('')
     if (!canInterface || !(nodeNumber >= 1 && nodeNumber <= 127)) {
       setDictionary(null)
       return
@@ -275,9 +303,10 @@ export function Diagnostics({ project, node, setNode, onBind, canInterface, revi
     try {
       const response = await fetch(`/api/canopen/node/dictionary?node=${nodeNumber}`, { cache: 'no-store' })
       if (!response.ok) throw new Error(await response.text())
-      setDictionary(await response.json() as DictionaryView)
-      setDictionaryError('')
+      const next = await response.json() as DictionaryView
+      if (requestId === dictionaryRequest.current) setDictionary({ ...next, node: nodeNumber, generation: nodeGeneration })
     } catch (cause) {
+      if (requestId !== dictionaryRequest.current) return
       setDictionary(null)
       setDictionaryError(cause instanceof Error ? cause.message : String(cause))
     }
@@ -287,7 +316,7 @@ export function Diagnostics({ project, node, setNode, onBind, canInterface, revi
   useEffect(() => {
     void refreshDictionary()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [nodeNumber, canInterface, infoStatus, revision])
+  }, [nodeNumber, canInterface, infoStatus, nodeGeneration, revision])
 
   // 模板设备状态：档案是否存在、节点是否在线、身份是否匹配。
   async function refreshExpected() {
@@ -356,7 +385,7 @@ export function Diagnostics({ project, node, setNode, onBind, canInterface, revi
       const device = await response.json() as { name: string }
       await refreshDictionary()
       setDictionaryNotice(`已更新设备「${device.name}」的 EDS`)
-    })
+    }, undefined, setDictionaryError)
   }
 
   async function unbindDictionary() {
@@ -369,12 +398,12 @@ export function Diagnostics({ project, node, setNode, onBind, canInterface, revi
       if (!response.ok) throw new Error(await response.text())
       await refreshDictionary()
       setDictionaryNotice('已解除该节点的设备绑定')
-    })
+    }, undefined, setDictionaryError)
   }
 
-  async function run(action: (id: number) => Promise<void>, key?: string) {
+  async function run(action: (id: number) => Promise<void>, key?: string, reportError = setError) {
     setBusy(true)
-    setError('')
+    reportError('')
     try {
       await action(parseField(node, 127, '节点 ID'))
       if (key) {
@@ -390,7 +419,7 @@ export function Diagnostics({ project, node, setNode, onBind, canInterface, revi
       if (key && /06020000/i.test(message)) {
         setUnsupported((current) => new Set(current).add(key))
       }
-      setError(message)
+      reportError(message)
     } finally {
       setBusy(false)
     }
@@ -483,7 +512,6 @@ export function Diagnostics({ project, node, setNode, onBind, canInterface, revi
   }
 
   function retryInfo(target: number) {
-    requested.current.delete(target)
     setNodeInfo((current) => {
       const next = { ...current }
       delete next[target]
@@ -493,7 +521,7 @@ export function Diagnostics({ project, node, setNode, onBind, canInterface, revi
 
   // 设备描述优先用设备自己上报的 0x1008；没有就退回 EDS 的 ProductName/文件名。
   async function saveToLibrary(target: number) {
-    const state = nodeInfo[target]
+    const state = infoFor(target)
     if (state?.status !== 'ok') return
     const info = state.data
     const name = window.prompt('设备名称（保存到设备库）', info.name || `节点 0x${hex(target)}`)
@@ -504,27 +532,22 @@ export function Diagnostics({ project, node, setNode, onBind, canInterface, revi
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           name: name.trim(),
-          vendorId: info.vendorId ?? undefined,
-          productCode: info.productCode ?? undefined,
           deviceType: info.deviceType ?? undefined,
           node: target,
+          interface: canInterface,
+          generation: info.generation,
         }),
       })
       if (!response.ok) throw new Error(await response.text())
       // 重新读取节点信息，让设备库名称显示出来。
-      requested.current.delete(target)
-      setNodeInfo((current) => {
-        const next = { ...current }
-        delete next[target]
-        return next
-      })
+      retryInfo(target)
       if (target === nodeNumber) await refreshDictionary()
       setDictionaryNotice(`已把设备「${name.trim()}」保存到设备库`)
     })
   }
 
   function nodeDescription(target: number) {
-    const state = nodeInfo[target]
+    const state = infoFor(target)
     if (!state) return <span className="hint">等待读取…</span>
     if (state.status === 'loading') return <span className="hint">读取中…</span>
     if (state.status === 'error') {
@@ -562,31 +585,36 @@ export function Diagnostics({ project, node, setNode, onBind, canInterface, revi
     )
   }
 
-  function readMapping() {
+  async function runMapping(action: (node: number) => Promise<void>) {
     setMappings([])
-    void run(async (id) => {
-      const result = await request<Tpdo>(`/api/canopen/${direction}`, { node: id, pdo })
-      setMappings([{ ...result, node: id, pdo, direction }])
+    setMappingPending(true)
+    await run(action, undefined, setMappingError)
+    setMappingPending(false)
+  }
+
+  function readMapping() {
+    void runMapping(async (id) => {
+      const result = await request<PdoMapping>(`/api/canopen/${direction}`, { node: id, pdo: pdoNumber })
+      setMappings([{ ...result, node: id, pdo: pdoNumber, direction, generation: nodeGeneration }])
     })
   }
 
   function readAllMappings() {
-    setMappings([])
-    void run(async (id) => {
+    void runMapping(async (id) => {
       const result = await request<MappingSet>(`/api/canopen/${direction}/all`, { node: id })
       // 只展示读回来的通道；设备没实现的 PDO 不占位置。
       const found = result.results.flatMap((item) => item.mapping
-        ? [{ ...item.mapping, node: result.node, pdo: item.pdo, direction: result.direction }]
+        ? [{ ...item.mapping, node: result.node, pdo: item.pdo, direction: result.direction, generation: nodeGeneration }]
         : [])
       setMappings(found)
-      if (found.length === 0) setError(`没有读到 ${direction.toUpperCase()}1–4 的任何映射`)
+      if (found.length === 0) setMappingError(`没有读到 ${direction.toUpperCase()}1–4 的任何映射`)
     })
   }
 
   const filter = nodeFilter.trim().toLowerCase()
   const nodes = (network?.nodes ?? []).filter((item) => {
     if (!filter) return true
-    const infoState = nodeInfo[item.node]
+    const infoState = infoFor(item.node)
     const info = infoState?.status === 'ok' ? infoState.data : undefined
     const text = [
       `0x${hex(item.node)}`,
@@ -633,7 +661,7 @@ export function Diagnostics({ project, node, setNode, onBind, canInterface, revi
             <input className="node-filter" type="search" value={nodeFilter} placeholder="ID / 描述"
               onChange={(event) => setNodeFilter(event.target.value)} />
           </label>
-          <span className="hint">点击节点编号选择当前节点；下面的 SDO 读写、PDO 映射和对象字典都针对它</span>
+          <span className="hint">点击节点编号，切换下方对象字典、SDO 和 PDO 的目标节点</span>
         </div>
         {networkError && <p role="alert">{networkError}</p>}
         {network && network.nodes.length === 0 && expected.length === 0 && <p>等待节点心跳…</p>}
@@ -651,7 +679,7 @@ export function Diagnostics({ project, node, setNode, onBind, canInterface, revi
               <tr key={item.node} className={nodeNumber === item.node ? 'selected' : ''}>
                 <td>
                   <button type="button" aria-pressed={nodeNumber === item.node} disabled={busy}
-                    onClick={() => editAddress(setNode, `0x${hex(item.node)}`)}>0x{hex(item.node)}</button>
+                    onClick={() => selectNode(item.node)}>0x{hex(item.node)}</button>
                 </td>
                 <td className="node-info">
                   {nodeDescription(item.node)}
@@ -718,7 +746,7 @@ export function Diagnostics({ project, node, setNode, onBind, canInterface, revi
               <tr key={`expected-${item.node}`} className={nodeNumber === item.node ? 'selected' : ''}>
                 <td>
                   <button type="button" aria-pressed={nodeNumber === item.node} disabled={busy}
-                    onClick={() => editAddress(setNode, `0x${hex(item.node)}`)}>0x{hex(item.node)}</button>
+                    onClick={() => selectNode(item.node)}>0x{hex(item.node)}</button>
                 </td>
                 <td className="node-info">
                   <div>{item.deviceName ?? item.device}</div>
@@ -771,72 +799,96 @@ export function Diagnostics({ project, node, setNode, onBind, canInterface, revi
         )}
       </section>
 
-      <section className="panel">
+      <section className="panel diagnostics-sdo-panel">
         <div className="panel-head">
-          <h2>SDO 读写与 PDO 映射</h2>
-          {nodeNumber >= 1 && nodeNumber <= 127 && <span className="hint">节点 0x{hex(nodeNumber)}</span>}
+          <h2>对象字典与节点操作</h2>
+          {nodeNumber >= 1 && nodeNumber <= 127 && <span className="hint">节点 <code>0x{hex(nodeNumber)}</code></span>}
         </div>
         {network && nodeNumber >= 1 && nodeNumber <= 127 && !selectedOnline && (
           <p className="hint">当前节点没有心跳；如果它没挂在总线上，SDO/PDO 操作会超时。</p>
         )}
-        <form className="project-actions" onSubmit={readObject}>
-          <label>Index <input value={index} onChange={(event) => editAddress(setIndex, event.target.value)} disabled={busy} /></label>
-          <label>Subindex <input value={subindex} onChange={(event) => editAddress(setSubindex, event.target.value)} disabled={busy} /></label>
-          <label>类型 <select value={dataType} onChange={(event) => { setDataType(event.target.value); clearObjectResult() }} disabled={busy}>
-            <option value="">原始字节</option>
-            {TYPES.map(([code, name]) => <option key={code} value={code}>{name}</option>)}
-          </select></label>
-          <button type="submit" disabled={busy || !canInterface || !readAllowed}>读取 SDO</button>
-        </form>
-        {object && <p className="hint">{object.name} · {object.access || '访问属性未描述'}</p>}
-        {missingObject && (
-          <p className="hint">
-            设备对象字典中没有 {objectAddress(Number(index), Number(subindex))}
-            （SDO abort 0x06020000），已禁止写入。
-          </p>
-        )}
-        <div className="project-actions diagnostics-pdo">
-          <label>写入值 <input className="sdo-write-value" value={writeText} disabled={busy || !writeAllowed}
-            placeholder={dataType ? '按所选类型填写' : '例如 96 00'}
-            onChange={(event) => setWriteText(event.target.value)} /></label>
-          <button type="button" disabled={busy || !canInterface || !writeAllowed || !writeText.trim()} onClick={writeObject}>写入 SDO</button>
-        </div>
-        <div className="project-actions diagnostics-pdo">
-          <label>方向 <select value={direction} onChange={(event) => setDirection(event.target.value as 'tpdo' | 'rpdo')} disabled={busy}>
-            <option value="tpdo">TPDO</option><option value="rpdo">RPDO</option>
-          </select></label>
-          <label>PDO 编号 <select value={pdo} onChange={(event) => setPdo(Number(event.target.value))} disabled={busy}>
-            {[1, 2, 3, 4].map((number) => <option key={number} value={number}>{number}</option>)}
-          </select></label>
-          <button type="button" disabled={busy || !canInterface} onClick={readMapping}>读取映射</button>
-          <button type="button" disabled={busy || !canInterface} onClick={readAllMappings}>
-            读取全部 {direction.toUpperCase()}1–4
-          </button>
-        </div>
-        {busy && nmtPending === null && <p role="status">等待设备应答…</p>}
-        {error && <p role="alert">{error}</p>}
-        {written && <p role="status">{written}</p>}
-        {value && <p>节点 0x{hex(value.node)} · {value.address} · <code>{bytes(value.raw)}</code>{value.value !== null && ` · ${value.value}`}</p>}
-        {mappings.length > 0 && (
-          <div className="diagnostics-mappings">
-            {mappings.map((item) => (
-              <MappingCard key={`${item.direction}-${item.pdo}`} mapping={item}
-                project={project} onBind={onBind} />
-            ))}
+        <div className="diagnostics-sdo-layout">
+          <ObjectDictionary
+            entries={entries}
+            device={currentDictionary?.device ?? null}
+            busy={busy}
+            importEnabled={canInterface !== null && nodeNumber >= 1 && nodeNumber <= 127}
+            error={dictionaryError || undefined}
+            notice={dictionaryNotice || currentDictionary?.error || undefined}
+            selected={object}
+            onUpdate={(file) => void updateDictionary(file)}
+            onUnbind={() => void unbindDictionary()}
+            onPick={selectObject} />
+          <div className="diagnostics-tool-stack">
+            <section ref={sdoEditor} tabIndex={-1} className="sdo-editor" aria-labelledby="sdo-editor-heading">
+              <h3 id="sdo-editor-heading">SDO 读写</h3>
+              {object && <p className="sdo-selected-object">
+                <strong>{object.name}</strong>
+                <span className="object-access">{accessLabel(object.access)}</span>
+              </p>}
+              <form id="sdo-read-form" className="sdo-address-fields" onSubmit={readObject}>
+                <label>索引 <input value={index} onChange={(event) => editAddress(setIndex, event.target.value)} disabled={busy} /></label>
+                <label>子索引 <input value={subindex} onChange={(event) => editAddress(setSubindex, event.target.value)} disabled={busy} /></label>
+                <label>数据类型 <select value={dataType} onChange={(event) => { setDataType(event.target.value); clearObjectResult() }} disabled={busy}>
+                  <option value="">原始字节</option>
+                  {TYPES.map(([code, name]) => <option key={code} value={code}>{name}</option>)}
+                </select></label>
+              </form>
+              <label className="sdo-write-field">写入值
+                <input className="sdo-write-value" value={writeText} disabled={busy || !writeAllowed}
+                  placeholder={dataType ? '按所选类型填写' : '例如 96 00'}
+                  onChange={(event) => setWriteText(event.target.value)} />
+              </label>
+              <div className="sdo-actions">
+                <ActionButton type="submit" form="sdo-read-form" tone="primary"
+                  disabled={busy || !canInterface || !readAllowed}>读取 SDO</ActionButton>
+                <ActionButton disabled={busy || !canInterface || !writeAllowed || !writeText.trim()}
+                  onClick={writeObject}>写入 SDO</ActionButton>
+              </div>
+              {missingObject && (
+                <p className="hint">
+                  设备对象字典中没有 {objectAddress(Number(index), Number(subindex))}
+                  （SDO abort 0x06020000），已禁止写入。
+                </p>
+              )}
+              {busy && !mappingPending && nmtPending === null && <p role="status">等待设备应答…</p>}
+              {error && <p role="alert">{error}</p>}
+              {written && <p className="sdo-result" role="status">{written}</p>}
+              {value && <div className="sdo-result" role="status">
+                <span className="hint">节点 0x{hex(value.node)} · {value.address}</span>
+                <code>{bytes(value.raw)}</code>
+                {value.value !== null && <strong>{value.value}</strong>}
+              </div>}
+            </section>
+            <section className="pdo-editor" aria-labelledby="pdo-editor-heading">
+              <h3 id="pdo-editor-heading">PDO 映射</h3>
+              <div className="pdo-mapping-fields">
+                <label>方向 <select value={direction} onChange={(event) => setDirection(event.target.value as 'tpdo' | 'rpdo')} disabled={busy}>
+                  <option value="tpdo">TPDO</option><option value="rpdo">RPDO</option>
+                </select></label>
+                <label>PDO 编号 <input type="number" min="1" max="512" step="1"
+                  value={pdo} onChange={(event) => setPdo(event.target.value)} disabled={busy} /></label>
+              </div>
+              <div className="pdo-actions">
+                <ActionButton tone="primary" disabled={busy || !canInterface || !Number.isInteger(pdoNumber) || pdoNumber < 1 || pdoNumber > 512}
+                  onClick={readMapping}>读取映射</ActionButton>
+                <ActionButton disabled={busy || !canInterface} onClick={readAllMappings}>
+                  读取全部 {direction.toUpperCase()}1–4
+                </ActionButton>
+              </div>
+              {mappingPending && <p role="status">等待读取 PDO 映射…</p>}
+              {mappingError && <p role="alert">{mappingError}</p>}
+              {visibleMappings.length > 0 && (
+                <PdoMappings mappings={visibleMappings} revision={revision} entries={entries} project={project} onBind={onBind} />
+              )}
+            </section>
           </div>
-        )}
+        </div>
       </section>
 
-      <ObjectDictionary
-        entries={entries}
-        device={dictionary?.device ?? null}
-        busy={busy}
-        importEnabled={canInterface !== null && nodeNumber >= 1 && nodeNumber <= 127}
-        error={dictionaryError || undefined}
-        notice={dictionaryNotice || dictionary?.error || undefined}
-        onUpdate={(file) => void updateDictionary(file)}
-        onUnbind={() => void unbindDictionary()}
-        onPick={selectObject} />
+      <CanControls key={`${nodeNumber}:${nodeGeneration}`} canInterface={canInterface} revision={revision}
+        node={nodeNumber} operational={selectedOnline && networkNodes.get(nodeNumber)?.state === '运行'}
+        busy={busy} setBusy={setBusy} />
 
       <section className="panel">
         <div className="panel-head"><h2>EMCY 事件</h2></div>
@@ -851,43 +903,6 @@ export function Diagnostics({ project, node, setNode, onBind, canInterface, revi
           </table>
         )}
       </section>
-    </div>
-  )
-}
-
-function MappingCard({ mapping, project, onBind }: {
-  mapping: MappingView
-  project: Project | null | undefined
-  onBind: (field: FieldBinding) => void
-}) {
-  const bound = mapping.direction === 'tpdo' ? project?.signals.filter((signal) =>
-    signal.source === 'canopenTpdo' && signal.address?.node === mapping.node && signal.address?.pdo === mapping.pdo - 1
-  ) ?? [] : []
-  const defaultMapping = mapping.direction === 'tpdo' && (mapping.rawCobId & 0xbfffffff) ===
-    0x180 + 0x100 * (mapping.pdo - 1) + mapping.node
-  const mappingMatches = bound.length > 0 && defaultMapping &&
-    bound.every((signal) => mapping.fields.some((field) =>
-      field.index === Number(signal.address?.index) && field.subindex === signal.address?.subindex &&
-      field.offset === signal.address?.offset && field.bits === signal.address?.bits
-    ))
-
-  return (
-    <div className="diagnostics-mapping">
-      <p>
-        节点 0x{hex(mapping.node)} · {mapping.direction.toUpperCase()}{mapping.pdo} · COB-ID 对象{' '}
-        <code>0x{hex(mapping.rawCobId, 8)}</code>
-      </p>
-      {mapping.direction === 'tpdo' && !defaultMapping && <p>绑定需要启用标准 CAN 帧并使用预定义 COB-ID。</p>}
-      {bound.length > 0 && <p>{mappingMatches ? '当前模板绑定与读回映射一致' : '当前模板绑定与读回映射不一致'}</p>}
-      <table>
-        <thead><tr><th>对象</th><th>位偏移</th><th>位宽</th>{mapping.direction === 'tpdo' && <th>模板</th>}</tr></thead>
-        <tbody>{mapping.fields.map((field) => <tr key={field.offset}>
-          <td>{objectAddress(field.index, field.subindex)}</td><td>{field.offset}</td><td>{field.bits}</td>
-          {mapping.direction === 'tpdo' && <td><button type="button" disabled={!defaultMapping} onClick={() => onBind({
-            ...field, node: mapping.node, pdo: mapping.pdo - 1, index: `0x${hex(field.index, 4)}`,
-          })}>添加为信号</button></td>}
-        </tr>)}</tbody>
-      </table>
     </div>
   )
 }

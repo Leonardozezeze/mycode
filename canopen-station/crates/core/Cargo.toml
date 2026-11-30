@@ -21,3 +21,6 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 station-protocol = { path = "../protocol" }
 canopen-rs = "0.6.1"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

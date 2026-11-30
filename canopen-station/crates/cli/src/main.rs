@@ -1,4 +1,7 @@
-use station_protocol::{archive::Samples, ProjectConfig};
+use station_protocol::{
+    archive::{Metadata, Replay, Samples},
+    ProjectConfig,
+};
 use std::{
     fs::File,
     io::{self, BufReader, BufWriter, Write},
@@ -40,32 +43,17 @@ fn main() -> ExitCode {
 fn export_csv(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let mut samples = Samples::open(BufReader::new(File::open(path)?))?;
     let count = samples.header.channels as usize;
-    let columns: Vec<String> = {
-        let sidecar = path.with_extension("json");
-        match File::open(sidecar) {
-            Ok(file) => {
-                let metadata: serde_json::Value = serde_json::from_reader(BufReader::new(file))?;
-                let columns: Vec<String> = serde_json::from_value(metadata["columns"].clone())?;
-                if columns.len() != count {
-                    return Err("归档列数与元数据不一致".into());
-                }
-                columns
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (1..=count)
-                .map(|index| format!("channel_{index}"))
-                .collect(),
-            Err(error) => return Err(error.into()),
-        }
-    };
+    let metadata = Metadata::read(path)?.unwrap_or_else(|| Metadata::unnamed(String::new(), count));
+    let mut replay = Replay::new(metadata, count)?;
     let mut out = BufWriter::new(io::stdout().lock());
     write!(out, "time_s")?;
-    for column in columns {
+    for column in &replay.columns {
         write!(out, ",\"{}\"", column.replace('"', "\"\""))?;
     }
     writeln!(out)?;
     while let Some((time, values)) = samples.next_sample()? {
         write!(out, "{time}")?;
-        for value in values {
+        for value in replay.expand(time, values)? {
             write!(out, ",")?;
             if value.is_finite() {
                 write!(out, "{value}")?;

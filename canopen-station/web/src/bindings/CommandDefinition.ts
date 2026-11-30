@@ -6,7 +6,7 @@ import type { CommandKind } from "./CommandKind";
  */
 export type CommandDefinition = { id: string, label: string, kind: CommandKind, 
 /**
- * 0 表示跟随控制台当前选中的节点
+ * 设备指令的固定目标节点。旧配置中的 0 需要重新指定。
  */
 node: string, index: string, subindex: number, 
 /**

@@ -1,7 +1,4 @@
-//! 模板库：一个目录放多份工程 JSON，`default.json` 是启动默认模板。
-//!
-//! 启动不再需要 `--config`：服务会加载 `<templates>/default.json`；
-//! 网页可以列出目录里的其它模板并应用，也可以把当前工程写回 default.json。
+//! 模板库以 `.default` 指定启动模板。
 
 use std::{
     fs,
@@ -65,7 +62,7 @@ impl Templates {
     pub fn load(&self, id: &str) -> Result<ProjectConfig, String> {
         let path = self.path(id)?;
         let project = ProjectConfig::load(&path)?;
-        project.validate()?;
+        crate::project::compile(&project).map_err(|error| error.to_string())?;
         Ok(project)
     }
 
@@ -81,10 +78,7 @@ impl Templates {
 
     /// 只改指针，不复制/覆盖模板内容。
     pub fn set_default(&self, id: &str) -> Result<(), String> {
-        Self::validate_id(id)?;
-        if !self.directory.join(id).is_file() {
-            return Err("模板不存在".into());
-        }
+        self.load(id)?;
         self.ensure()
             .map_err(|error| format!("创建模板目录失败：{error}"))?;
         let target = self.directory.join(DEFAULT_POINTER);
@@ -141,6 +135,7 @@ impl Templates {
         let mut project = project.unwrap_or_default();
         project.format = CURRENT_FORMAT;
         project.name = base.to_owned();
+        crate::project::compile(&project).map_err(|error| error.to_string())?;
         project.save(&path)?;
         Ok((id, project))
     }
@@ -150,6 +145,7 @@ impl Templates {
         if !path.is_file() {
             return Err("模板不存在".into());
         }
+        crate::project::compile(project).map_err(|error| error.to_string())?;
         project.save(&path)
     }
 
@@ -164,10 +160,7 @@ impl Templates {
             if !id.to_ascii_lowercase().ends_with(".json") || !path.is_file() {
                 continue;
             }
-            let parsed = ProjectConfig::load(&path).and_then(|project| {
-                project.validate()?;
-                Ok(project)
-            });
+            let parsed = self.load(&id);
             items.push(match parsed {
                 Ok(project) => TemplateInfo {
                     id: id.clone(),

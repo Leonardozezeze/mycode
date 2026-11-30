@@ -9,21 +9,25 @@ mod eds;
 mod history;
 mod logbus;
 mod notes;
+mod pdo_monitor;
 mod project;
 mod recording;
+mod rpdo;
 mod serial_link;
 mod templates;
+#[cfg(test)]
+mod tests;
 
 use project::Channel;
 use station_protocol::{
-    wire::{Batch, Hello, SignalMeta, Stats},
+    wire::{Batch, Hello, RecordingStatus, SignalMeta, Stats},
     ProjectConfig,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use std::{
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, TryLockError},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -50,29 +54,33 @@ use tracing::{error, info, warn};
 #[derive(Parser, Debug)]
 #[command(name = "station-core", version, about = "CANopen 采集服务")]
 struct Args {
-    /// 模板目录。启动时加载其中的 default.json。
-    #[arg(long, default_value = "templates")]
-    templates: PathBuf,
+    /// 模板目录。默认使用项目根目录下的 templates。
+    #[arg(long)]
+    templates: Option<PathBuf>,
 
-    /// 将匹配的 TPDO 帧持续归档到此目录。
+    /// 录制目录。默认使用项目根目录下的 recordings。
     #[arg(long)]
     record_dir: Option<PathBuf>,
 
-    /// 网页历史会话目录。默认使用 --record-dir。
+    /// 关闭本次运行的自动录制，仍可以查看历史会话。
+    #[arg(long)]
+    no_record: bool,
+
+    /// 网页历史会话目录。默认与录制目录相同。
     #[arg(long)]
     history_dir: Option<PathBuf>,
 
-    /// 节点备注文件。不存在时自动创建，修改后原子写回。
-    #[arg(long, default_value = "node-notes.json")]
-    notes_file: PathBuf,
+    /// 节点备注文件。默认使用项目根目录下的 node-notes.json。
+    #[arg(long)]
+    notes_file: Option<PathBuf>,
 
-    /// 设备库 JSON：设备型号、身份码与节点绑定。
-    #[arg(long, default_value = "devices.json")]
-    devices: PathBuf,
+    /// 设备库 JSON。默认使用项目根目录下的 devices.json。
+    #[arg(long)]
+    devices: Option<PathBuf>,
 
-    /// EDS 文件目录。
-    #[arg(long, default_value = "eds")]
-    eds_dir: PathBuf,
+    /// EDS 文件目录。默认使用项目根目录下的 eds。
+    #[arg(long)]
+    eds_dir: Option<PathBuf>,
 
     /// 信号过期时间（毫秒）
     #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..))]
@@ -82,11 +90,11 @@ struct Args {
     #[arg(long, default_value_t = 3000, value_parser = clap::value_parser!(u64).range(1..))]
     heartbeat_timeout_ms: u64,
 
-    /// SocketCAN 接口名
-    #[arg(short, long, default_value = "can0")]
-    interface: String,
+    /// 启动时连接的 SocketCAN 接口。省略时在网页中手动连接。
+    #[arg(short, long)]
+    interface: Option<String>,
 
-    /// 启动时等待网页连接 CAN。
+    /// 跳过启动连接，优先于 --interface。
     #[arg(long)]
     no_can: bool,
 
@@ -110,6 +118,50 @@ struct Args {
     /// 控制台串口波特率，8N1。
     #[arg(long, default_value_t = 115_200, value_parser = clap::value_parser!(u32).range(1..))]
     baud: u32,
+}
+
+struct DataPaths {
+    templates: PathBuf,
+    notes_file: PathBuf,
+    devices: PathBuf,
+    eds_dir: PathBuf,
+    record_dir: Option<PathBuf>,
+    history_dir: PathBuf,
+}
+
+impl Args {
+    fn startup_interface(&self) -> Option<&str> {
+        if self.no_can {
+            return None;
+        }
+        self.interface.as_deref()
+    }
+
+    fn data_paths(&self, working_dir: &Path) -> DataPaths {
+        let data_dir = working_dir
+            .ancestors()
+            .find(|directory| {
+                directory.join("crates/core/Cargo.toml").is_file()
+                    && directory.join("crates/protocol/Cargo.toml").is_file()
+                    && directory.join("web/vite.config.ts").is_file()
+            })
+            .unwrap_or(working_dir);
+        let resolve = |configured: Option<&Path>, default: &str| {
+            configured.map_or_else(|| data_dir.join(default), |path| working_dir.join(path))
+        };
+        let recordings = resolve(self.record_dir.as_deref(), "recordings");
+        DataPaths {
+            templates: resolve(self.templates.as_deref(), "templates"),
+            notes_file: resolve(self.notes_file.as_deref(), "node-notes.json"),
+            devices: resolve(self.devices.as_deref(), "devices.json"),
+            eds_dir: resolve(self.eds_dir.as_deref(), "eds"),
+            record_dir: (!self.no_record).then(|| recordings.clone()),
+            history_dir: self
+                .history_dir
+                .as_ref()
+                .map_or(recordings, |path| working_dir.join(path)),
+        }
+    }
 }
 
 fn parse_push_hz(text: &str) -> Result<f64, String> {
@@ -147,6 +199,7 @@ struct Snapshot {
     interface: Option<String>,
     frames: u64,
     bus_frames: u64,
+    pdo_frames: pdo_monitor::FrameCache,
     last_bus_frame_ms: u64,
     project: Option<Arc<ProjectConfig>>,
     plan: Option<project::Plan>,
@@ -157,9 +210,8 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn new(project: Option<ProjectConfig>) -> Result<Self, String> {
+    fn new(project: Option<ProjectConfig>, stale_ms: u64) -> Result<Self, String> {
         let (signals, plan) = if let Some(config) = &project {
-            config.validate()?;
             let plan = project::compile(config).map_err(|error| error.to_string())?;
             let signals = config
                 .signals
@@ -182,23 +234,16 @@ impl Snapshot {
             (signals, None)
         };
         let signals: Vec<SignalMeta> = signals;
-        let layout = project.as_ref().map(|config| {
-            Arc::new(recording::Layout {
-                project: config.name.clone(),
-                columns: config.archive_keys(),
-                slots: config
-                    .signals
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(slot, signal)| signal.recorded.then_some(slot))
-                    .collect(),
-            })
-        });
+        let layout = project
+            .as_ref()
+            .and_then(|config| recording::Layout::for_project(config, stale_ms))
+            .map(Arc::new);
         Ok(Self {
             revision: 0,
             interface: None,
             frames: 0,
             bus_frames: 0,
+            pdo_frames: Default::default(),
             last_bus_frame_ms: 0,
             layout,
             project: project.map(Arc::new),
@@ -229,12 +274,14 @@ impl Snapshot {
 #[derive(Clone)]
 struct AppState {
     args: Arc<Args>,
+    record_dir: Option<PathBuf>,
+    history_dir: PathBuf,
     monitor: Arc<Mutex<diagnostics::Monitor>>,
     control: Arc<tokio::sync::Mutex<commands::Control>>,
     serial: Arc<serial_link::SerialLink>,
     logs: Arc<logbus::LogBus>,
     /// 正在写入的归档会话文件，历史清理要跳过它。
-    recording: Arc<Mutex<Option<PathBuf>>>,
+    recording: Arc<Mutex<recording::RecorderState>>,
     notes: Arc<notes::NoteStore>,
     devices: Arc<devices::DeviceStore>,
     templates: Arc<templates::Templates>,
@@ -263,48 +310,36 @@ async fn main() -> Result<()> {
     }
 
     let args = Args::parse();
+    let startup_interface = args.startup_interface().map(str::to_owned);
     info!(
-        interface = %args.interface,
+        interface = startup_interface.as_deref().unwrap_or("等待网页连接"),
         cob_id = format!("{:#05X}", args.cob_id),
         listen = %args.listen,
         push_hz = args.push_hz,
         "启动 station-core"
     );
 
-    let templates = Arc::new(templates::Templates::new(args.templates.clone()));
+    let paths = args.data_paths(&std::env::current_dir()?);
+    info!(
+        templates = %paths.templates.display(),
+        devices = %paths.devices.display(),
+        eds = %paths.eds_dir.display(),
+        notes = %paths.notes_file.display(),
+        "使用本地配置路径"
+    );
+    if let Some(directory) = &paths.record_dir {
+        info!(directory = %directory.display(), "自动录制已启用");
+    }
+    let templates = Arc::new(templates::Templates::new(paths.templates));
     if let Err(error) = templates.ensure() {
         warn!(%error, "创建模板目录失败");
     }
-    // 默认模板由模板目录里的 .default 指针决定，而不是固定文件名。
-    let (project, active_template) = match templates.default_id() {
-        Some(id) => match templates.load(&id) {
-            Ok(project) => (Some(project), Some(id)),
-            Err(error) => {
-                warn!(
-                    template = %id,
-                    %error,
-                    "默认模板加载失败，先进入演示模式；可在网页重新选择"
-                );
-                (None, None)
-            }
-        },
-        None => {
-            warn!(
-                directory = %args.templates.display(),
-                "未设置默认模板，先进入演示模式；请在网页模板库选择并设为默认"
-            );
-            (None, None)
-        }
-    };
-    if args.record_dir.is_some() && project.is_none() {
+    let (snapshot, active_template) = startup_snapshot(&templates, args.stale_ms)?;
+    if paths.record_dir.is_some() && snapshot.project.is_none() {
         warn!("尚未加载模板，录制会在应用模板后开始");
     }
-    let snapshot = Snapshot::new(project).map_err(anyhow::Error::msg)?;
-    let notes = Arc::new(notes::NoteStore::load(args.notes_file.clone()));
-    let devices = Arc::new(devices::DeviceStore::load(
-        args.devices.clone(),
-        args.eds_dir.clone(),
-    ));
+    let notes = Arc::new(notes::NoteStore::load(paths.notes_file));
+    let devices = Arc::new(devices::DeviceStore::load(paths.devices, paths.eds_dir));
 
     // 立刻丢掉这个 receiver：`let (tx, _rx)` 里的 `_rx` 是具名绑定，
     // 会活到 main 结束，导致 receiver_count() 永远 >= 1——
@@ -316,6 +351,8 @@ async fn main() -> Result<()> {
         started: Instant::now(),
         snapshot: Arc::new(Mutex::new(snapshot)),
         args: Arc::new(args),
+        record_dir: paths.record_dir,
+        history_dir: paths.history_dir,
         monitor: Arc::default(),
         control: Arc::default(),
         serial: Arc::default(),
@@ -328,8 +365,39 @@ async fn main() -> Result<()> {
         tx,
     };
 
-    let app = Router::new()
+    let app = router(state.clone());
+
+    let listener = tokio::net::TcpListener::bind(state.args.listen)
+        .await
+        .with_context(|| format!("绑定 {} 失败", state.args.listen))?;
+    info!(
+        health = format!("http://{}/healthz", state.args.listen),
+        "HTTP/WS 服务已就绪"
+    );
+
+    if let Some(interface) = startup_interface {
+        if let Err((_, message)) = can_link::change(&state, Some(interface)).await {
+            warn!(%message, "启动时未连接 CAN，可在网页选择接口");
+        }
+    }
+    if let Some(message) = serial_link::connect_at_startup(&state).await {
+        warn!(%message, "启动时未连接 UART，可在网页选择串口");
+    }
+    let broadcaster = tokio::spawn(broadcaster(state.clone()));
+    let result = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .context("HTTP 服务异常退出");
+
+    state.control.lock().await.disconnect().await;
+    broadcaster.abort();
+    result
+}
+
+fn router(state: AppState) -> Router {
+    Router::new()
         .route("/ws", get(ws_upgrade))
+        .route("/ws/serial", get(serial_link::terminal))
         .route("/healthz", get(healthz))
         .route("/api/canopen/network", get(diagnostics::network))
         .route("/api/canopen/node/info", post(diagnostics::node_info))
@@ -354,7 +422,14 @@ async fn main() -> Result<()> {
         .route("/api/canopen/tpdo", post(diagnostics::tpdo))
         .route("/api/canopen/rpdo", post(diagnostics::rpdo))
         .route("/api/canopen/tpdo/all", post(diagnostics::tpdo_all))
+        .route("/api/canopen/tpdo/live", post(pdo_monitor::live))
         .route("/api/canopen/rpdo/all", post(diagnostics::rpdo_all))
+        .route("/api/canopen/rpdo/preview", post(rpdo::preview))
+        .route("/api/canopen/rpdo/send", post(rpdo::send_manual))
+        .route(
+            "/api/canopen/sync",
+            get(commands::sync_status).post(commands::execute_sync),
+        )
         .route("/api/commands/execute", post(commands::execute))
         .route("/api/can", get(can_link::status).put(can_link::configure))
         .route("/api/can/bitrate", put(can_link::configure_bitrate))
@@ -380,35 +455,30 @@ async fn main() -> Result<()> {
         .route("/api/sessions/{id}/export", get(history::export))
         // EDS 走 JSON、设备库走 zip；64 MiB 覆盖多个大 EDS 的归档。
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
-        .with_state(state.clone());
+        .with_state(state)
+}
 
-    let listener = tokio::net::TcpListener::bind(state.args.listen)
-        .await
-        .with_context(|| format!("绑定 {} 失败", state.args.listen))?;
-    info!(
-        health = format!("http://{}/healthz", state.args.listen),
-        "HTTP/WS 服务已就绪"
-    );
-
-    if !state.args.no_can {
-        if let Err((_, message)) =
-            can_link::change(&state, Some(state.args.interface.clone())).await
+fn startup_snapshot(
+    templates: &templates::Templates,
+    stale_ms: u64,
+) -> Result<(Snapshot, Option<String>)> {
+    if let Some(id) = templates.default_id() {
+        match templates
+            .load(&id)
+            .and_then(|config| Snapshot::new(Some(config), stale_ms))
         {
-            warn!(%message, "启动时未连接 CAN，可在网页选择接口");
+            Ok(snapshot) => return Ok((snapshot, Some(id))),
+            Err(error) => {
+                warn!(template = %id, %error, "默认模板加载失败，先进入演示模式；可在网页重新选择");
+            }
         }
+    } else {
+        warn!("未设置默认模板，先进入演示模式；请在网页模板库选择并设为默认");
     }
-    if let Some(message) = serial_link::connect_at_startup(&state).await {
-        warn!(%message, "启动时未连接 UART，可在网页选择串口");
-    }
-    let broadcaster = tokio::spawn(broadcaster(state.clone()));
-    let result = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("HTTP 服务异常退出");
-
-    state.control.lock().await.disconnect().await;
-    broadcaster.abort();
-    result
+    Ok((
+        Snapshot::new(None, stale_ms).map_err(anyhow::Error::msg)?,
+        None,
+    ))
 }
 
 fn now_ms() -> u64 {
@@ -427,6 +497,8 @@ async fn can_reader(
     mut recorder: Option<recording::Recorder>,
 ) {
     let cob_id = state.args.cob_id;
+    let heartbeat_timeout = Duration::from_millis(state.args.heartbeat_timeout_ms);
+    let stale_timeout = Duration::from_millis(state.args.stale_ms);
     loop {
         match socket.read_frame().await {
             Ok(frame) => {
@@ -437,16 +509,20 @@ async fn can_reader(
                 if data.is_extended() {
                     continue;
                 }
-                if matches!(data.raw_id(), 0x081..=0x0ff | 0x581..=0x5ff | 0x701..=0x77f) {
+                if matches!(data.raw_id(), 0x080..=0x0ff | 0x581..=0x5ff | 0x701..=0x77f) {
                     if let Ok(mut monitor) = state.monitor.lock() {
-                        monitor.receive(data.raw_id(), data.data());
+                        monitor.receive(data.raw_id(), data.data(), heartbeat_timeout);
                     }
                 }
                 let Ok(mut snapshot) = state.snapshot.lock() else {
                     error!("快照锁中毒，采集任务退出");
                     return;
                 };
-                let ms = now_ms();
+                let time = (Instant::now(), now_ms());
+                let ms = time.1;
+                snapshot
+                    .pdo_frames
+                    .capture(data.raw_id(), data.data(), time);
                 snapshot.bus_frames += 1;
                 snapshot.last_bus_frame_ms = ms;
                 let Snapshot {
@@ -456,38 +532,23 @@ async fn can_reader(
                     layout,
                     ..
                 } = &mut *snapshot;
-                let fields = if let Some(plan) = plan {
-                    let Some(fields) = plan.get(&data.raw_id()) else {
+                let frame_plan = if let Some(plan) = plan {
+                    let Some(frame_plan) = plan.get(&data.raw_id()) else {
                         continue;
                     };
-                    Some(fields.as_slice())
+                    Some(frame_plan)
                 } else {
                     if data.raw_id() != cob_id {
                         continue;
                     }
                     None
                 };
-                let time = (Instant::now(), ms);
-                if let Some(fields) = fields {
-                    project::update(fields, data.data(), channels, time);
+                if let Some(frame_plan) = frame_plan {
+                    frame_plan.update(data.data(), channels, time, stale_timeout);
                     if let (Some(recorder), Some(layout)) = (&mut recorder, layout) {
-                        if layout
-                            .slots
-                            .iter()
-                            .any(|slot| fields.iter().any(|field| field.slot == *slot))
+                        if let Some(values) =
+                            frame_plan.archive_values(&layout.slots, channels, time.0)
                         {
-                            let values = layout
-                                .slots
-                                .iter()
-                                .map(|slot| {
-                                    fields
-                                        .iter()
-                                        .any(|field| field.slot == *slot)
-                                        .then(|| channels[*slot].current(time.0, Duration::MAX))
-                                        .flatten()
-                                        .unwrap_or(f64::NAN)
-                                })
-                                .collect();
                             recorder.enqueue(recording::Sample {
                                 layout: layout.clone(),
                                 values,
@@ -551,6 +612,9 @@ async fn broadcaster(state: AppState) {
             continue;
         }
         tick = 0;
+        let Some(recording) = recording_status(&state, &snapshot) else {
+            continue;
+        };
         let frames = snapshot.frames;
         let hz = frames.saturating_sub(stat_frames) as f64
             / stat_clock.elapsed().as_secs_f64().max(f64::EPSILON);
@@ -558,8 +622,10 @@ async fn broadcaster(state: AppState) {
         stat_frames = frames;
         let stats = Stats {
             kind: "stats",
+            revision: snapshot.revision,
             frames,
             hz,
+            recording,
         };
         if let Ok(text) = serde_json::to_string(&stats) {
             let _ = state.tx.send(text);
@@ -567,11 +633,36 @@ async fn broadcaster(state: AppState) {
     }
 }
 
+fn recording_status(state: &AppState, snapshot: &Snapshot) -> Option<RecordingStatus> {
+    if state.record_dir.is_none() {
+        return Some(RecordingStatus::Disabled);
+    }
+    let error_status = |message| Some(RecordingStatus::Failed { message });
+    // 创建会话和清理历史会短暂持有此锁，跳过本次状态推送，避免阻塞 CAN 采样。
+    let recorder = match state.recording.try_lock() {
+        Ok(recorder) => recorder,
+        Err(TryLockError::WouldBlock) => return None,
+        Err(TryLockError::Poisoned(_)) => return error_status("录制状态不可用".into()),
+    };
+    if let Some(message) = &recorder.error {
+        return error_status(message.clone());
+    }
+    if snapshot.interface.is_none() {
+        return Some(RecordingStatus::WaitingForCan);
+    }
+    Some(match &snapshot.layout {
+        None => RecordingStatus::WaitingForSignals,
+        Some(layout) if recorder.recording_layout(layout) => RecordingStatus::Recording,
+        Some(_) => RecordingStatus::WaitingForData,
+    })
+}
+
 fn current_batch(state: &AppState, snapshot: &Snapshot) -> Batch {
     let now = Instant::now();
     let timeout = Duration::from_millis(state.args.stale_ms);
     Batch {
         kind: "batch",
+        revision: snapshot.revision,
         time_ms: state.t0_ms + state.started.elapsed().as_millis() as u64,
         values: snapshot
             .channels
@@ -693,8 +784,8 @@ async fn apply_project(
     state: &AppState,
     config: ProjectConfig,
 ) -> Result<Arc<ProjectConfig>, (StatusCode, String)> {
-    let mut next =
-        Snapshot::new(Some(config)).map_err(|error| (StatusCode::UNPROCESSABLE_ENTITY, error))?;
+    let mut next = Snapshot::new(Some(config), state.args.stale_ms)
+        .map_err(|error| (StatusCode::UNPROCESSABLE_ENTITY, error))?;
     let project = next.project.clone().expect("工程已加载");
     let internal = |error: &str| (StatusCode::INTERNAL_SERVER_ERROR, error.to_owned());
     let mut control = state.control.lock().await;
@@ -708,9 +799,10 @@ async fn apply_project(
     let interface = next.interface.clone();
     let hello =
         serde_json::to_string(&next.hello(state)).map_err(|error| internal(&error.to_string()))?;
+    std::mem::swap(&mut next.pdo_frames, &mut snapshot.pdo_frames);
     *snapshot = next;
-    drop(snapshot);
     let _ = state.tx.send(hello);
+    drop(snapshot);
     // 模板里的 devices 段同步到设备库；缺失的设备只记日志，不阻止切换。
     state
         .devices

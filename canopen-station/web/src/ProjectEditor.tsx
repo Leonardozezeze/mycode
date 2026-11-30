@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
+import { ActionButton } from './Controls'
 import type { Project } from './station'
 import { EMPTY_TEMPLATE, parseTemplate, TemplateForms, type Selection, type Template } from './TemplateForms'
 
@@ -22,6 +23,12 @@ interface DeviceEntry {
   edsError?: string
 }
 
+interface TemplateDraft {
+  id: string | null
+  saved: Template | null
+  project: Template
+}
+
 function deviceLabel(device: DeviceEntry) {
   if (!device.eds) return `${device.name}（无 EDS）`
   if (device.edsError) return `${device.name}（EDS 解析失败）`
@@ -29,34 +36,53 @@ function deviceLabel(device: DeviceEntry) {
   return device.name
 }
 
-export function ProjectEditor({ active, selection, onSelect }: {
+export function ProjectEditor({ visible, connectedAt, active, selection, onSelect }: {
+  visible: boolean
+  connectedAt: number | null
   active: Project | null | undefined
   selection: Selection | null
   onSelect: (selection: Selection | null) => void
 }) {
-  const [draft, setDraft] = useState<Template | null>(null)
+  const [draft, setDraft] = useState<TemplateDraft | null>(null)
   const [json, setJson] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [feedback, setFeedback] = useState<{ message: string; error: boolean } | null>(null)
   const [templates, setTemplates] = useState<TemplateEntry[]>([])
   const [templateError, setTemplateError] = useState('')
   const [libraryBusy, setLibraryBusy] = useState(false)
-  const [selectedId, setSelectedId] = useState<string | null>(null)
   const [deviceOptions, setDeviceOptions] = useState<DeviceEntry[]>([])
   const [addNode, setAddNode] = useState('')
   const [addDevice, setAddDevice] = useState('')
   const [addNote, setAddNote] = useState('')
-  const project = draft ?? active ?? EMPTY_TEMPLATE
+  const project = draft?.project ?? active ?? EMPTY_TEMPLATE
+  const selectedId = draft?.id
   const deviceRefs = project.devices ?? []
   const selected = templates.find((entry) => entry.id === selectedId) ?? null
   const hasDefault = templates.some((entry) => entry.default)
+  const dirty = useMemo(() => draft !== null && draft.project !== draft.saved &&
+    JSON.stringify(draft.project) !== JSON.stringify(draft.saved), [draft])
+  const rawJsonDirty = useMemo(() => json !== null && json !== JSON.stringify(project, null, 2), [json, project])
+  const unfinished = json !== null || selection !== null
+  const warnBeforeLeaving = dirty || rawJsonDirty || selection !== null
 
-  async function fetchTemplates() {
-    const response = await fetch('/api/templates', { cache: 'no-store' })
-    if (!response.ok) throw new Error(await response.text())
+  useEffect(() => {
+    if (!warnBeforeLeaving) return
+    function beforeUnload(event: BeforeUnloadEvent) {
+      event.preventDefault()
+      event.returnValue = ''
+    }
+    window.addEventListener('beforeunload', beforeUnload)
+    return () => window.removeEventListener('beforeunload', beforeUnload)
+  }, [warnBeforeLeaving])
+
+  async function fetchTemplates(signal?: AbortSignal) {
+    const response = await fetch('/api/templates', { cache: 'no-store', signal })
+    if (!response.ok) throw new Error((await response.text()) || `HTTP ${response.status}`)
     const items = await response.json() as TemplateEntry[]
-    setTemplates(items)
-    setTemplateError('')
+    if (!signal?.aborted) {
+      setTemplates(items)
+      setTemplateError('')
+    }
     return items
   }
 
@@ -65,54 +91,67 @@ export function ProjectEditor({ active, selection, onSelect }: {
     try {
       await fetchTemplates()
     } catch (cause) {
-      setTemplateError(cause instanceof Error ? cause.message : String(cause))
+      setTemplateError(`读取模板库失败（${cause instanceof Error ? cause.message : String(cause)}）`)
     } finally {
       setLibraryBusy(false)
     }
   }
 
-  async function loadTemplate(id: string) {
-    const response = await fetch(`/api/templates/${encodeURIComponent(id)}`, { cache: 'no-store' })
-    if (!response.ok) throw new Error(await response.text())
-    replace(parseTemplate(JSON.stringify(await response.json())))
+  async function readTemplate(id: string, signal?: AbortSignal) {
+    const response = await fetch(`/api/templates/${encodeURIComponent(id)}`, { cache: 'no-store', signal })
+    if (!response.ok) throw new Error((await response.text()) || `HTTP ${response.status}`)
+    return parseTemplate(JSON.stringify(await response.json()))
   }
 
-  async function loadDevices() {
+  async function loadTemplate(id: string) {
+    const next = await readTemplate(id)
+    setLoaded(id, next)
+  }
+
+  async function loadDevices(signal?: AbortSignal) {
     try {
-      const response = await fetch('/api/devices', { cache: 'no-store' })
+      const response = await fetch('/api/devices', { cache: 'no-store', signal })
       if (!response.ok) throw new Error(await response.text())
       const data = await response.json() as { devices: DeviceEntry[] }
+      if (signal?.aborted) return
       setDeviceOptions(data.devices)
       setAddDevice((current) => current && data.devices.some((item) => item.id === current)
         ? current
         : data.devices[0]?.id ?? '')
     } catch (cause) {
-      setFeedback({ message: cause instanceof Error ? cause.message : String(cause), error: true })
+      if (!signal?.aborted) {
+        setFeedback({ message: cause instanceof Error ? cause.message : String(cause), error: true })
+      }
     }
   }
 
   useEffect(() => {
-    let closed = false
+    if (!visible) return
+    const controller = new AbortController()
+    const { signal } = controller
     void (async () => {
       setLibraryBusy(true)
-      void loadDevices()
+      void loadDevices(signal)
       try {
-        const items = await fetchTemplates()
-        // 运行中的模板自动载入编辑器；自定义工程或演示模式不强行选模板。
+        const items = await fetchTemplates(signal)
         const running = items.find((entry) => entry.active)
-        if (!closed && running) {
-          setSelectedId(running.id)
-          await loadTemplate(running.id)
+        if (!signal.aborted && running && !draft) {
+          const next = await readTemplate(running.id, signal)
+          if (!signal.aborted) {
+            setDraft((current) => current ?? { id: running.id, saved: next, project: next })
+          }
         }
       } catch (cause) {
-        if (!closed) setTemplateError(cause instanceof Error ? cause.message : String(cause))
+        if (!signal.aborted) {
+          setTemplateError(`读取模板库失败（${cause instanceof Error ? cause.message : String(cause)}）`)
+        }
       } finally {
-        if (!closed) setLibraryBusy(false)
+        if (!signal.aborted) setLibraryBusy(false)
       }
     })()
-    return () => { closed = true }
+    return () => controller.abort()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  }, [visible, connectedAt])
 
   async function run(action: () => Promise<void>) {
     setBusy(true)
@@ -126,16 +165,24 @@ export function ProjectEditor({ active, selection, onSelect }: {
     }
   }
 
-  function replace(next: Template) {
-    setDraft(next)
+  function setLoaded(id: string, next: Template) {
+    setDraft({ id, saved: next, project: next })
     setJson(null)
     onSelect(null)
   }
 
+  function updateDraft(next: Template) {
+    setDraft((current) => ({ id: current?.id ?? null, saved: current?.saved ?? null, project: next }))
+    setFeedback(null)
+  }
+
+  function confirmDiscard() {
+    return !warnBeforeLeaving || window.confirm('当前编辑内容还未保存，确定放弃修改？')
+  }
+
   async function selectTemplate(entry: TemplateEntry) {
     if (!entry.valid || entry.id === selectedId) return
-    if (draft && !window.confirm(`载入模板「${entry.name || entry.id}」会替换当前编辑内容，继续？`)) return
-    setSelectedId(entry.id)
+    if (!confirmDiscard()) return
     await run(async () => {
       await loadTemplate(entry.id)
       setFeedback(null)
@@ -144,7 +191,7 @@ export function ProjectEditor({ active, selection, onSelect }: {
 
   async function createBlank() {
     const name = window.prompt('新模板名称（保存为 <名称>.json）')
-    if (!name?.trim()) return
+    if (!name?.trim() || !confirmDiscard()) return
     await run(async () => {
       const response = await fetch('/api/templates', {
         method: 'POST',
@@ -154,7 +201,6 @@ export function ProjectEditor({ active, selection, onSelect }: {
       if (!response.ok) throw new Error(await response.text())
       const result = await response.json() as { id: string }
       await loadTemplates()
-      setSelectedId(result.id)
       await loadTemplate(result.id)
       setFeedback({ message: `已创建模板 ${result.id}`, error: false })
     })
@@ -170,7 +216,7 @@ export function ProjectEditor({ active, selection, onSelect }: {
     }
     const suggested = (parsed.name || file.name.replace(/\.json$/i, '')).trim()
     const name = window.prompt('导入为新模板，请输入名称', suggested)
-    if (!name?.trim()) return
+    if (!name?.trim() || !confirmDiscard()) return
     await run(async () => {
       const response = await fetch('/api/templates', {
         method: 'POST',
@@ -180,7 +226,6 @@ export function ProjectEditor({ active, selection, onSelect }: {
       if (!response.ok) throw new Error(await response.text())
       const result = await response.json() as { id: string }
       await loadTemplates()
-      setSelectedId(result.id)
       await loadTemplate(result.id)
       setFeedback({ message: `已导入模板 ${result.id}`, error: false })
     })
@@ -209,21 +254,30 @@ export function ProjectEditor({ active, selection, onSelect }: {
     }
   }
 
-  async function applySelected() {
-    if (!selected) return
-    if (!window.confirm(`将当前编辑内容保存回「${selected.id}」并应用到工作台？`)) return
+  async function saveSelected() {
+    if (!selected || !dirty || unfinished) return
     await run(async () => {
-      let response = await fetch(`/api/templates/${encodeURIComponent(selected.id)}`, {
+      const response = await fetch(`/api/templates/${encodeURIComponent(selected.id)}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(project),
       })
-      if (!response.ok) throw new Error(await response.text())
-      response = await fetch(`/api/templates/${encodeURIComponent(selected.id)}/apply`, { method: 'POST' })
-      if (!response.ok) throw new Error(await response.text())
-      replace(parseTemplate(JSON.stringify(await response.json())))
+      if (!response.ok) throw new Error((await response.text()) || `HTTP ${response.status}`)
+      setDraft({ id: selected.id, saved: project, project })
       await loadTemplates()
-      setFeedback({ message: `已保存并应用模板 ${selected.id}${await deviceWarning()}`, error: false })
+      setFeedback({ message: `已保存模板 ${selected.id}`, error: false })
+    })
+  }
+
+  async function applySelected() {
+    if (!selected || dirty || unfinished) return
+    if (!window.confirm(`将已保存的模板「${selected.id}」应用到工作台？`)) return
+    await run(async () => {
+      const response = await fetch(`/api/templates/${encodeURIComponent(selected.id)}/apply`, { method: 'POST' })
+      if (!response.ok) throw new Error((await response.text()) || `HTTP ${response.status}`)
+      setLoaded(selected.id, parseTemplate(JSON.stringify(await response.json())))
+      await loadTemplates()
+      setFeedback({ message: `已应用模板 ${selected.id}${await deviceWarning()}`, error: false })
     })
   }
 
@@ -244,8 +298,7 @@ export function ProjectEditor({ active, selection, onSelect }: {
   }
 
   function updateDeviceRefs(next: NonNullable<Template['devices']>) {
-    setDraft({ ...project, devices: next } as Template)
-    setFeedback(null)
+    updateDraft({ ...project, devices: next } as Template)
   }
 
   function addDeviceRef() {
@@ -291,9 +344,9 @@ export function ProjectEditor({ active, selection, onSelect }: {
     await run(async () => {
       const response = await fetch(`/api/templates/${encodeURIComponent(selected.id)}`, { method: 'DELETE' })
       if (!response.ok) throw new Error(await response.text())
-      setSelectedId(null)
       setDraft(null)
       setJson(null)
+      onSelect(null)
       await loadTemplates()
       setFeedback({ message: `已删除模板 ${selected.id}`, error: false })
     })
@@ -303,17 +356,18 @@ export function ProjectEditor({ active, selection, onSelect }: {
     <section className="panel project-editor">
       <div className="panel-head"><h2>工程模板</h2></div>
       <div className="project-actions">
-        <button type="button" disabled={busy} onClick={() => void createBlank()}>新建空白模板</button>
-        <button type="button" disabled={busy || !selected} onClick={() => void applySelected()}>应用此模板</button>
+        <ActionButton icon="add" disabled={busy} onClick={() => void createBlank()}>新建空白模板</ActionButton>
+        <ActionButton icon="save" disabled={busy || !selected || !dirty || unfinished} onClick={() => void saveSelected()}>保存模板</ActionButton>
+        <ActionButton tone="primary" disabled={busy || !selected || dirty || unfinished} onClick={() => void applySelected()}>应用此模板</ActionButton>
         <button type="button" disabled={busy || !selected} onClick={() => void setDefaultSelected()}>设为默认模板</button>
-        <button type="button" disabled={busy || !selected} onClick={exportSelected}>导出此模板</button>
-        <button type="button" className="button-danger" disabled={busy || !selected}
-          onClick={() => void deleteSelected()}>删除此模板</button>
+        <ActionButton icon="download" disabled={busy || !selected} onClick={exportSelected}>导出此模板</ActionButton>
+        <ActionButton tone="danger" disabled={busy || !selected} onClick={() => void deleteSelected()}>删除此模板</ActionButton>
       </div>
       <p className="hint">
-        在下方选中并编辑模板；「应用此模板」会先把编辑内容保存回该文件，再切换到工作台运行。
-        「设为默认模板」只记录名称，下次启动加载它。
+        「保存模板」写入选中的文件。「应用此模板」将已保存的模板切换到工作台运行。
       </p>
+      {(dirty || rawJsonDirty) && <p role="status">未保存修改{unfinished ? '，请先完成当前编辑' : ''}</p>}
+      {unfinished && !dirty && !rawJsonDirty && <p className="hint">完成当前编辑后可保存或应用模板。</p>}
       {feedback && <p role={feedback.error ? 'alert' : 'status'}>{feedback.message}</p>}
 
       <div className="template-library">
@@ -329,9 +383,9 @@ export function ProjectEditor({ active, selection, onSelect }: {
                 if (file) void importTemplate(file)
               }} />
           </label>
-          <button type="button" disabled={libraryBusy} onClick={() => void loadTemplates()}>
+          <ActionButton icon="refresh" disabled={libraryBusy} onClick={() => void loadTemplates()}>
             {libraryBusy ? '读取中…' : '刷新'}
-          </button>
+          </ActionButton>
         </div>
         {templateError && <p role="alert">{templateError}</p>}
         {!hasDefault && templates.length > 0 && (
@@ -347,7 +401,7 @@ export function ProjectEditor({ active, selection, onSelect }: {
               <tr key={entry.id} className={entry.id === selectedId ? 'selected' : ''}>
                 <td>
                   <input type="radio" name="template" aria-label={`选择 ${entry.id}`}
-                    checked={entry.id === selectedId} disabled={busy || !entry.valid}
+                    checked={entry.id === selectedId} disabled={busy || libraryBusy || !entry.valid}
                     onChange={() => void selectTemplate(entry)} />
                 </td>
                 <td><code>{entry.id}</code></td>
@@ -429,10 +483,7 @@ export function ProjectEditor({ active, selection, onSelect }: {
         project={project}
         selection={selection}
         onSelect={onSelect}
-        onChange={(next) => {
-          setDraft(next)
-          setFeedback(null)
-        }}
+        onChange={updateDraft}
         busy={busy || json !== null}
       />
       <div className="template-json">
@@ -445,7 +496,10 @@ export function ProjectEditor({ active, selection, onSelect }: {
             <textarea aria-label="工程 JSON" spellCheck={false} value={json} disabled={busy}
               onChange={(event) => setJson(event.target.value)} />
             <div className="project-actions">
-              <button type="button" disabled={busy} onClick={() => void run(async () => replace(parseTemplate(json)))}>更新草稿</button>
+              <button type="button" disabled={busy} onClick={() => void run(async () => {
+                updateDraft(parseTemplate(json))
+                setJson(null)
+              })}>更新草稿</button>
               <button type="button" disabled={busy} onClick={() => { setJson(null); setFeedback(null) }}>取消 JSON 编辑</button>
             </div>
           </>

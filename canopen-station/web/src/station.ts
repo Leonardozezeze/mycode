@@ -15,6 +15,8 @@ export type {
   Stats,
   ChartDefinition,
   CommandDefinition as ProjectCommand,
+  DerivedOperand,
+  DerivedSignal,
   ProjectConfig as Project,
   SignalAddress as FieldBinding,
   SignalDefinition,
@@ -88,11 +90,13 @@ export function useStation(windowSeconds = 60): StationSnapshot {
     let ws: WebSocket | null = null
     let timer: number | undefined
     let backoff = 500
+    let revision: number | undefined
     // 上限按最高推送频率 240Hz 估，实际窗口长度由裁剪逻辑保证。
     const maxPoints = Math.max(60, Math.round(windowSeconds * 240))
 
     const connect = () => {
       if (closed) return
+      revision = undefined
       ws = new WebSocket(stationWsUrl())
 
       ws.onopen = () => {
@@ -109,10 +113,12 @@ export function useStation(windowSeconds = 60): StationSnapshot {
         }
 
         if (msg.t === 'hello') {
+          revision = msg.revision
           buf.current = { xs: [], ys: msg.signals.map(() => []), t0: undefined }
           setSnapshot((s) => ({ ...s, hello: msg, stats: null, latest: null, xs: [], ys: [] }))
           return
         }
+        if (revision === undefined || msg.revision !== revision) return
         if (msg.t === 'stats') {
           setSnapshot((s) => ({ ...s, stats: msg }))
           return

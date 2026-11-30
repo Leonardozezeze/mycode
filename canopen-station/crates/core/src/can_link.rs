@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use socketcan::{
     nl::{CanState, Mtu},
     tokio::CanSocket,
-    CanInterface,
+    CanInterface, SocketOptions,
 };
 use tokio::task::JoinHandle;
 use tracing::info;
@@ -173,23 +173,21 @@ pub async fn change(state: &AppState, interface: Option<String>) -> Result<(), A
         }
         let socket = CanSocket::open(name)
             .map_err(|error| (StatusCode::BAD_GATEWAY, format!("无法打开 {name}：{error}")))?;
-        let recorder = state
-            .args
-            .record_dir
-            .clone()
-            .map(|directory| Recorder::start(directory, state.recording.clone()))
-            .transpose()
-            .map_err(|error| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("无法打开归档目录：{error}"),
-                )
-            })?;
-        Some((Arc::new(socket), recorder))
+        // 读取同一套接字上的外部 SYNC 时应排除本服务刚发送的帧。
+        socket.set_recv_own_msgs(false).map_err(|error| {
+            (
+                StatusCode::BAD_GATEWAY,
+                format!("无法配置 CAN 接收：{error}"),
+            )
+        })?;
+        Some(Arc::new(socket))
     } else {
         None
     };
     control.disconnect().await;
+    if let Ok(mut recording) = state.recording.lock() {
+        *recording = Default::default();
+    }
     match &interface {
         Some(name) => info!(interface = %name, "CAN 采集已连接"),
         None => info!("CAN 采集已断开"),
@@ -206,6 +204,7 @@ pub async fn change(state: &AppState, interface: Option<String>) -> Result<(), A
         snapshot.interface = interface;
         snapshot.frames = 0;
         snapshot.bus_frames = 0;
+        snapshot.pdo_frames.clear();
         snapshot.last_frame_ms = 0;
         snapshot.last_bus_frame_ms = 0;
         snapshot.channels.fill_with(Channel::default);
@@ -225,7 +224,10 @@ pub async fn change(state: &AppState, interface: Option<String>) -> Result<(), A
     state
         .devices
         .sync_template(connected.as_deref(), &template_devices);
-    if let Some((socket, recorder)) = next {
+    if let Some(socket) = next {
+        let recorder = state.record_dir.as_ref().and_then(|directory| {
+            Recorder::start_for_connection(directory, state.recording.clone())
+        });
         let reader = tokio::spawn(can_reader(state.clone(), socket.clone(), recorder));
         control.link = Some(Connection { socket, reader });
     }

@@ -14,15 +14,20 @@ use canopen_rs::{
 };
 use serde::{Deserialize, Serialize};
 use socketcan::{tokio::CanSocket, CanFrame, Frame};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tracing::info;
 
-use crate::{now_ms, AppState};
+use crate::{
+    now_ms,
+    pdo_monitor::{self, MappingResponse},
+    AppState,
+};
 
 #[derive(Clone, Copy)]
 struct Heartbeat {
     state: NmtState,
     received: Instant,
+    generation: u64,
     /// 实测心跳周期。首次心跳还没有第二个样本，为 `None`。
     period_ms: Option<u64>,
 }
@@ -37,6 +42,7 @@ pub(crate) struct Identity {
 #[derive(Clone, Copy)]
 pub(crate) struct Presence {
     pub state: NmtState,
+    pub generation: u64,
     pub online: bool,
     pub period_ms: Option<u64>,
     pub identity: Option<Identity>,
@@ -49,6 +55,7 @@ pub struct Monitor {
     bootups: BTreeMap<u8, Instant>,
     pending: BTreeMap<u8, Pending>,
     identities: BTreeMap<u8, Identity>,
+    pub(crate) external_sync: watch::Sender<Option<Instant>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -78,23 +85,34 @@ struct Emergency {
 }
 
 impl Monitor {
-    /// 记录 `0x1018` 身份；CAN 接口切换时 Monitor 整体重置，缓存自动失效。
-    pub(crate) fn record_identity(&mut self, node: u8, identity: Identity) {
+    fn generation(&self, node: u8) -> Option<u64> {
+        self.heartbeats.get(&node).map(|beat| beat.generation)
+    }
+
+    fn record_identity(&mut self, node: u8, generation: Option<u64>, identity: Identity) -> bool {
+        if self.generation(node) != generation {
+            return false;
+        }
         self.identities.insert(node, identity);
+        true
     }
 
     pub(crate) fn presence(&self, node: u8, timeout: Duration) -> Option<Presence> {
         let beat = self.heartbeats.get(&node)?;
         Some(Presence {
             state: beat.state,
+            generation: beat.generation,
             online: beat.received.elapsed() < timeout,
             period_ms: beat.period_ms,
             identity: self.identities.get(&node).copied(),
         })
     }
 
-    pub fn receive(&mut self, id: u32, data: &[u8]) {
+    pub fn receive(&mut self, id: u32, data: &[u8], heartbeat_timeout: Duration) {
         match id {
+            0x080 if data.len() <= 1 => {
+                self.external_sync.send_replace(Some(Instant::now()));
+            }
             0x701..=0x77f => {
                 if let Ok(bytes) = <&[u8; 1]>::try_from(data) {
                     if bytes[0] & 0x80 == 0 {
@@ -105,12 +123,24 @@ impl Monitor {
                                 self.bootups.insert(node, received);
                             }
                             let previous = self.heartbeats.get(&node).copied();
-                            let period_ms = measure_period(previous, received, state);
+                            let continued = state != NmtState::Initialising
+                                && previous.is_some_and(|beat| {
+                                    received.saturating_duration_since(beat.received)
+                                        < heartbeat_timeout
+                                });
+                            let generation =
+                                previous.map_or(1, |beat| beat.generation + u64::from(!continued));
+                            if !continued {
+                                self.identities.remove(&node);
+                            }
+                            let period_ms =
+                                measure_period(previous.filter(|_| continued), received, state);
                             self.heartbeats.insert(
                                 node,
                                 Heartbeat {
                                     state,
                                     received,
+                                    generation,
                                     period_ms,
                                 },
                             );
@@ -182,8 +212,13 @@ impl Drop for PendingGuard {
 #[serde(rename_all = "camelCase")]
 struct Node {
     node: u8,
+    generation: u64,
     state: &'static str,
     online: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vendor_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    product_code: Option<u32>,
     /// 实测心跳周期；设备刚上线或没收到第二个心跳时为 `null`。
     period_ms: Option<u64>,
     /// 人工备注，保存在 --notes-file 里。
@@ -213,6 +248,7 @@ fn measure_period(previous: Option<Heartbeat>, received: Instant, state: NmtStat
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Network {
+    interface: Option<String>,
     nodes: Vec<Node>,
     emergencies: Vec<Emergency>,
     heartbeat_timeout_ms: u64,
@@ -223,6 +259,12 @@ pub async fn network(State(state): State<AppState>) -> Result<Json<Network>, Sta
         .monitor
         .lock()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let interface = state
+        .snapshot
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .interface
+        .clone();
     let timeout = state.args.heartbeat_timeout_ms;
     let now = Instant::now();
     let nodes = monitor
@@ -230,16 +272,21 @@ pub async fn network(State(state): State<AppState>) -> Result<Json<Network>, Sta
         .iter()
         .map(|(&node, beat)| {
             let age_ms = now.saturating_duration_since(beat.received).as_millis() as u64;
+            let identity = monitor.identities.get(&node).copied().unwrap_or_default();
             Node {
                 node,
+                generation: beat.generation,
                 state: nmt_label(beat.state),
                 online: age_ms < timeout,
+                vendor_id: identity.vendor_id,
+                product_code: identity.product_code,
                 period_ms: beat.period_ms,
                 note: state.notes.get(node),
             }
         })
         .collect();
     Ok(Json(Network {
+        interface,
         nodes,
         emergencies: monitor.emergencies.iter().rev().cloned().collect(),
         heartbeat_timeout_ms: timeout,
@@ -256,6 +303,47 @@ pub(crate) fn nmt_label(state: NmtState) -> &'static str {
 }
 
 type ApiError = (StatusCode, String);
+
+/// 调用方持有 CAN 控制锁，防止接口在检查与操作之间切换。
+pub(crate) fn online_node(
+    state: &AppState,
+    node: u8,
+    expected_interface: Option<&str>,
+    expected_generation: Option<u64>,
+) -> Result<(String, Presence), ApiError> {
+    validate_node(node)?;
+    let interface = state
+        .snapshot
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "采集状态不可用".into()))?
+        .interface
+        .clone()
+        .ok_or((StatusCode::CONFLICT, "请先连接 CAN 接口".into()))?;
+    if expected_interface.is_some_and(|expected| expected != interface) {
+        return Err((
+            StatusCode::CONFLICT,
+            "CAN 接口已切换，请重新选择节点".into(),
+        ));
+    }
+    let timeout = Duration::from_millis(state.args.heartbeat_timeout_ms);
+    let presence = state
+        .monitor
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "诊断状态不可用".into()))?
+        .presence(node, timeout)
+        .filter(|presence| presence.online)
+        .ok_or((
+            StatusCode::CONFLICT,
+            format!("当前总线未检测到在线节点 0x{node:02X}"),
+        ))?;
+    if expected_generation.is_some_and(|expected| expected != presence.generation) {
+        return Err((
+            StatusCode::CONFLICT,
+            "节点已重启或重新上线，请重新选择节点".into(),
+        ));
+    }
+    Ok((interface, presence))
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -668,27 +756,40 @@ pub(crate) fn validate_node(node: u8) -> Result<NodeId, ApiError> {
 #[derive(Deserialize)]
 pub struct TpdoRequest {
     node: u8,
-    pdo: u8,
+    pdo: u16,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Tpdo {
     pub(crate) raw_cob_id: u32,
     pub(crate) fields: Vec<TpdoField>,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct TpdoField {
-    index: u16,
-    subindex: u8,
+    pub(crate) index: u16,
+    pub(crate) subindex: u8,
     pub(crate) offset: u16,
     pub(crate) bits: u8,
+}
+
+pub(crate) fn classic_pdo_id(raw_cob_id: u32) -> Option<u32> {
+    let cob_id = raw_cob_id & 0x7ff;
+    let reserved = matches!(cob_id, 0..=0x080 | 0x100..=0x180 | 0x581..=0x5ff | 0x601..=0x67f | 0x6e0..=0x6ff | 0x701..=0x7ff);
+    (raw_cob_id & 0xbfff_f800 == 0 && !reserved).then_some(cob_id)
 }
 
 #[derive(Deserialize)]
 pub struct NodeRequest {
     node: u8,
+}
+
+#[derive(Deserialize)]
+pub struct NodeInfoRequest {
+    node: u8,
+    interface: Option<String>,
+    generation: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -722,6 +823,7 @@ pub async fn set_note(
 #[serde(rename_all = "camelCase")]
 pub struct NodeInfo {
     node: u8,
+    generation: Option<u64>,
     /// 0x1008 设备名称；设备不支持分段上传时为空。
     name: Option<String>,
     /// 0x1000 设备类型（高 16 位设备类型，低 16 位规范号）。
@@ -761,7 +863,7 @@ async fn read_u32(
 /// 任何一个对象读失败只记在 `errors` 里，不影响其它字段。
 pub async fn node_info(
     State(state): State<AppState>,
-    Json(request): Json<NodeRequest>,
+    Json(request): Json<NodeInfoRequest>,
 ) -> Result<Json<NodeInfo>, ApiError> {
     require_local(&state)?;
     let control = state
@@ -771,6 +873,25 @@ pub async fn node_info(
     let socket = control.socket()?;
     let node = validate_node(request.node)?;
     info!(node = node.raw(), "读取节点设备信息");
+    let unavailable = || (StatusCode::INTERNAL_SERVER_ERROR, "诊断状态不可用".into());
+    let generation = if request.interface.is_some() || request.generation.is_some() {
+        Some(
+            online_node(
+                &state,
+                node.raw(),
+                request.interface.as_deref(),
+                request.generation,
+            )?
+            .1
+            .generation,
+        )
+    } else {
+        state
+            .monitor
+            .lock()
+            .map_err(|_| unavailable())?
+            .generation(node.raw())
+    };
 
     let mut errors = Vec::new();
     let name = match read_object(&socket, &state.monitor, node, Address::new(0x1008, 0)).await {
@@ -809,6 +930,25 @@ pub async fn node_info(
         }
     };
 
+    if !state
+        .monitor
+        .lock()
+        .map_err(|_| unavailable())?
+        .record_identity(
+            node.raw(),
+            generation,
+            Identity {
+                vendor_id,
+                product_code,
+            },
+        )
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            "节点已重启或重新上线，请重新读取身份".into(),
+        ));
+    }
+
     // 已有绑定优先（身份可能读不到）；没有绑定时再按厂商/产品自动匹配。
     let interface = state
         .snapshot
@@ -833,18 +973,9 @@ pub async fn node_info(
         },
     };
 
-    if let Ok(mut monitor) = state.monitor.lock() {
-        monitor.record_identity(
-            node.raw(),
-            Identity {
-                vendor_id,
-                product_code,
-            },
-        );
-    }
-
     Ok(Json(NodeInfo {
         node: node.raw(),
+        generation,
         name,
         device_type,
         vendor_id,
@@ -858,9 +989,9 @@ pub async fn node_info(
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MappingResult {
-    pdo: u8,
+    pdo: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
-    mapping: Option<Tpdo>,
+    mapping: Option<MappingResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
@@ -876,14 +1007,14 @@ pub struct MappingSet {
 pub async fn tpdo(
     State(state): State<AppState>,
     Json(request): Json<TpdoRequest>,
-) -> Result<Json<Tpdo>, ApiError> {
+) -> Result<Json<MappingResponse>, ApiError> {
     read_mapping(&state, request, false).await
 }
 
 pub async fn rpdo(
     State(state): State<AppState>,
     Json(request): Json<TpdoRequest>,
-) -> Result<Json<Tpdo>, ApiError> {
+) -> Result<Json<MappingResponse>, ApiError> {
     read_mapping(&state, request, true).await
 }
 
@@ -921,7 +1052,7 @@ async fn read_all_mappings(
         match pdo_mapping(state, &socket, node, number, receive).await {
             Ok(mapping) => results.push(MappingResult {
                 pdo: number,
-                mapping: Some(mapping),
+                mapping: Some(pdo_monitor::describe_mapping(state, mapping, receive)?),
                 error: None,
             }),
             Err((_, message)) => results.push(MappingResult {
@@ -942,7 +1073,7 @@ async fn read_mapping(
     state: &AppState,
     request: TpdoRequest,
     receive: bool,
-) -> Result<Json<Tpdo>, ApiError> {
+) -> Result<Json<MappingResponse>, ApiError> {
     require_local(state)?;
     let control = state
         .control
@@ -956,22 +1087,23 @@ async fn read_mapping(
         rpdo = receive,
         "读取 PDO 映射"
     );
-    Ok(Json(
-        pdo_mapping(state, &socket, node, request.pdo, receive).await?,
-    ))
+    let mapping = pdo_mapping(state, &socket, node, request.pdo, receive).await?;
+    Ok(Json(pdo_monitor::describe_mapping(
+        state, mapping, receive,
+    )?))
 }
 
 pub(crate) async fn pdo_mapping(
     state: &AppState,
     socket: &CanSocket,
     node: NodeId,
-    number: u8,
+    number: u16,
     receive: bool,
 ) -> Result<Tpdo, ApiError> {
-    if !(1..=4).contains(&number) {
-        return Err((StatusCode::BAD_REQUEST, "请选择 PDO1–4".into()));
+    if !(1..=512).contains(&number) {
+        return Err((StatusCode::BAD_REQUEST, "请选择 PDO1–512".into()));
     }
-    let pdo = u16::from(number - 1);
+    let pdo = number - 1;
     let read = |address| exchange(socket, &state.monitor, node, address);
     let invalid = || (StatusCode::BAD_GATEWAY, "设备返回了无效的 PDO 参数".into());
     let communication = if receive { 0x1400 } else { 0x1800 };
@@ -981,7 +1113,7 @@ pub(crate) async fn pdo_mapping(
             .try_into()
             .map_err(|_| invalid())?,
     );
-    let map = if receive { 0x1600 } else { 0x1a00 } + pdo;
+    let map = (if receive { 0x1600 } else { 0x1a00 }) + pdo;
     let count: [u8; 1] = read(Address::new(map, 0))
         .await?
         .try_into()
@@ -1009,4 +1141,52 @@ pub(crate) async fn pdo_mapping(
         offset += u16::from(bits);
     }
     Ok(Tpdo { raw_cob_id, fields })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn observes_only_default_sync_frames_with_a_valid_length() {
+        let mut monitor = Monitor::default();
+        let timeout = Duration::from_secs(1);
+        let mut observed = monitor.external_sync.subscribe();
+        monitor.receive(0x080, &[1, 2], timeout);
+        assert!(!observed.has_changed().unwrap());
+        monitor.receive(0x080, &[], timeout);
+        assert!(observed.borrow_and_update().is_some());
+        monitor.receive(0x080, &[1], timeout);
+        assert!(observed.has_changed().unwrap());
+    }
+
+    #[test]
+    fn heartbeat_generation_invalidates_old_identity_on_boot_or_reappearance() {
+        let mut monitor = Monitor::default();
+        let timeout = Duration::from_secs(1);
+        let identity = Identity {
+            vendor_id: Some(1),
+            product_code: Some(2),
+        };
+        monitor.receive(0x710, &[5], timeout);
+        let first = monitor.generation(16);
+        assert!(monitor.record_identity(16, first, identity));
+
+        monitor.receive(0x710, &[5], timeout);
+        assert_eq!(monitor.generation(16), first);
+        assert!(monitor.presence(16, timeout).unwrap().identity.is_some());
+
+        monitor.receive(0x710, &[0], timeout);
+        monitor.receive(0x710, &[5], timeout);
+        let after_boot = monitor.generation(16);
+        assert_ne!(after_boot, first);
+        assert!(!monitor.record_identity(16, first, identity));
+        assert!(monitor.presence(16, timeout).unwrap().identity.is_none());
+        assert!(monitor.record_identity(16, after_boot, identity));
+
+        monitor.heartbeats.get_mut(&16).unwrap().received = Instant::now() - timeout;
+        monitor.receive(0x710, &[5], timeout);
+        assert_ne!(monitor.generation(16), after_boot);
+        assert!(monitor.presence(16, timeout).unwrap().identity.is_none());
+    }
 }

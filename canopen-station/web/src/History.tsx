@@ -1,5 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { Chart } from './Chart'
+import { ActionButton } from './Controls'
+import { parseHistoryRange, type TimeRange } from './historyRange'
 
 interface Session {
   id: string
@@ -21,6 +23,7 @@ function formatSize(bytes: number) {
 interface View {
   rows: { time: number; values: (number | null)[] }[]
   sourceRows: number
+  gaps?: [number, number][][]
 }
 
 const COLORS = ['#4aa3ff', '#ffb454', '#5fd38d', '#f26d78', '#b48ef2', '#4fd1c5']
@@ -35,7 +38,9 @@ export function History() {
   const [sessions, setSessions] = useState<Session[]>([])
   const [id, setId] = useState('')
   const [refresh, setRefresh] = useState(0)
-  const [range, setRange] = useState<[number, number]>([0, 0])
+  const [range, setRange] = useState<TimeRange>([0, 0])
+  const [rangeVersion, setRangeVersion] = useState(0)
+  const [rangeError, setRangeError] = useState('')
   const [result, setResult] = useState<{ key: string; view: View } | null>(null)
   const [listError, setListError] = useState('')
   const [loadError, setLoadError] = useState<{ key: string; message: string } | null>(null)
@@ -46,7 +51,7 @@ export function History() {
   const query = session ? `/api/sessions/${encodeURIComponent(session.id)}` : ''
   const params = new URLSearchParams({ from: String(range[0]), to: String(range[1]) })
   const viewUrl = session ? `${query}/view?${params}` : ''
-  const requestKey = `${refresh}:${viewUrl}`
+  const requestKey = `${refresh}:${rangeVersion}:${viewUrl}`
   const view = result?.key === requestKey ? result.view : null
   const error = loadError?.key === requestKey ? loadError.message : ''
   const loading = Boolean(session && !view && !error)
@@ -76,26 +81,34 @@ export function History() {
     return () => controller.abort()
   }, [viewUrl, requestKey])
 
+  function showRange(next: TimeRange) {
+    setRange(next)
+    setRangeError('')
+    setRangeVersion((value) => value + 1)
+  }
+
   function select(nextId: string) {
     const next = sessions.find((item) => item.id === nextId)
     setId(nextId)
-    setRange([0, next?.duration ?? 0])
+    showRange([0, next?.duration ?? 0])
   }
 
   function pan(direction: number) {
     if (!session) return
     const width = range[1] - range[0]
     const from = Math.max(0, Math.min(session.duration - width, range[0] + direction * width * 0.5))
-    setRange([from, Math.min(session.duration, from + width)])
+    showRange([from, Math.min(session.duration, from + width)])
   }
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!session) return
     const data = new FormData(event.currentTarget)
-    const from = Number(data.get('from'))
-    const to = Number(data.get('to'))
-    setRange([Math.max(0, Math.min(from, to)), Math.min(session.duration, Math.max(from, to))])
+    try {
+      showRange(parseHistoryRange(String(data.get('from') ?? ''), String(data.get('to') ?? ''), session.duration))
+    } catch (cause) {
+      setRangeError(cause instanceof Error ? cause.message : String(cause))
+    }
   }
 
   async function cleanup() {
@@ -111,7 +124,7 @@ export function History() {
       if (!response.ok) throw new Error(await response.text())
       const result = await response.json() as { deleted: number; failed: string[]; skipped: string | null }
       setId('')
-      setRange([0, 0])
+      showRange([0, 0])
       setListing(true)
       setRefresh((value) => value + 1)
       setNotice({
@@ -142,7 +155,7 @@ export function History() {
       if (!response.ok) throw new Error(await response.text())
       if (sessionId === id) {
         setId('')
-        setRange([0, 0])
+        showRange([0, 0])
       }
       setListing(true)
       setRefresh((value) => value + 1)
@@ -169,16 +182,16 @@ export function History() {
             ))}
           </select>
         </label>
-        <button type="button" disabled={listing} onClick={() => {
+        <ActionButton icon="refresh" disabled={listing} onClick={() => {
           setListError('')
           setListing(true)
           setRefresh((value) => value + 1)
-        }}>刷新列表</button>
-        <button type="button" disabled={!session || busy} onClick={exportCurrent}>导出会话（zip）</button>
-        <button type="button" disabled={!session || busy || session.active}
-          onClick={() => session && void removeSession(session.id)}>删除当前会话</button>
-        <button type="button" disabled={listing || busy || sessions.length === 0}
-          onClick={() => void cleanup()}>清理历史会话…</button>
+        }}>刷新列表</ActionButton>
+        <ActionButton icon="download" disabled={!session || busy} onClick={exportCurrent}>导出会话（zip）</ActionButton>
+        <ActionButton tone="danger" disabled={!session || busy || session.active}
+          onClick={() => session && void removeSession(session.id)}>删除当前会话</ActionButton>
+        <ActionButton tone="danger" disabled={listing || busy || sessions.length === 0}
+          onClick={() => void cleanup()}>清理历史会话…</ActionButton>
       </div>
       {listError && <p role="alert">{listError}</p>}
       {notice && <p role={notice.error ? 'alert' : 'status'}>{notice.text}</p>}
@@ -190,15 +203,17 @@ export function History() {
             {session.samples.toLocaleString()} 条采样 · {session.duration.toFixed(2)} 秒 · {formatSize(session.size)}
             {session.active ? ' · 录制中' : ''} · 拖选波形可放大
           </p>
-          <form className="project-actions" onSubmit={submit} key={`${id}:${range.join('-')}`}>
+          <form className="project-actions" onSubmit={submit} onChange={() => setRangeError('')}
+            noValidate key={`${id}:${rangeVersion}`}>
             <label>起点（秒） <input type="number" name="from" required min="0" max={session.duration} step="any" defaultValue={range[0]} /></label>
             <label>终点（秒） <input type="number" name="to" required min="0" max={session.duration} step="any" defaultValue={range[1]} /></label>
-            <button type="submit">查看区间</button>
+            <ActionButton type="submit" tone="primary">查看区间</ActionButton>
             <button type="button" disabled={range[0] <= 0 || range[0] === range[1]} onClick={() => pan(-1)}>向前</button>
             <button type="button" disabled={range[1] >= session.duration || range[0] === range[1]} onClick={() => pan(1)}>向后</button>
-            <button type="button" onClick={() => setRange([0, session.duration])}>全段</button>
-            <a href={`${query}/csv?${params}`}>导出区间 CSV</a>
+            <button type="button" onClick={() => showRange([0, session.duration])}>全段</button>
+            <a className="control-link" href={`${query}/csv?${params}`}>导出区间 CSV</a>
           </form>
+          {rangeError && <p role="alert">{rangeError}</p>}
           {loading && <p role="status">正在加载波形…</p>}
           {error && <p role="alert">{error}</p>}
           {view && (
@@ -206,11 +221,12 @@ export function History() {
               <p className="hint">显示 {view.rows.length.toLocaleString()} / {view.sourceRows.toLocaleString()} 条采样</p>
               {view.rows.length > 0 ? (
                 <Chart
-                  curves={session.columns.map((label, index) => ({ label, color: COLORS[index % COLORS.length] }))}
+                  curves={session.columns.map((label, index) => ({ id: `${session.id}:${index}`, label, color: COLORS[index % COLORS.length] }))}
                   xs={view.rows.map((row) => row.time)}
                   ys={session.columns.map((_, index) => view.rows.map((row) => row.values[index]))}
+                  historyGaps={view.gaps}
                   timeRange={range}
-                  onSelectRange={(from, to) => setRange([Math.max(0, from), Math.min(session.duration, to)])}
+                  onSelectRange={(from, to) => showRange([Math.max(0, from), Math.min(session.duration, to)])}
                   height={420}
                 />
               ) : <p>此区间没有采样。</p>}

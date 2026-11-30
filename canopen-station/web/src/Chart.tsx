@@ -1,10 +1,12 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import uPlot from 'uplot'
 import 'uplot/dist/uPlot.min.css'
 
+import { ActionButton } from './Controls'
 import { formatDuration } from './time'
 
 export interface CurveSpec {
+  id: string
   label: string
   color: string
   unit?: string
@@ -18,6 +20,7 @@ interface ChartProps {
   ys: (number | null)[][]
   windowSeconds?: number
   timeRange?: [number, number]
+  historyGaps?: [number, number][][]
   onSelectRange?: (from: number, to: number) => void
   height?: number
   yMin?: number
@@ -36,14 +39,17 @@ interface ChartProps {
  * 两条纪律：
  * 1. **只有曲线定义变化时才重建图表**，数据更新一律走 setData。
  *    每帧重建会把浏览器拖死，这是流式图表最常见的性能错误。
- * 2. 实时无效值断线。历史归档中的空列允许跨帧连接，原始缺失值仍会保留在导出中。
+ * 2. 实时曲线按空值断开。历史曲线按服务端识别的失效区间断开。
  */
-export function Chart({ curves, xs, ys, windowSeconds = 30, timeRange, onSelectRange, height = 340, yMin, yMax, autoY = false, runtime, measure = false }: ChartProps) {
+export function Chart({ curves, xs, ys, windowSeconds = 30, timeRange, historyGaps, onSelectRange, height = 340, yMin, yMax, autoY = false, runtime, measure = false }: ChartProps) {
   const host = useRef<HTMLDivElement | null>(null)
   const plot = useRef<uPlot | null>(null)
   const lastWidth = useRef(0)
   const selection = useRef(onSelectRange)
+  const gapsRef = useRef(historyGaps)
+  const readoutId = useId()
   const [cursor, setCursor] = useState<number | null>(null)
+  const [hiddenCurves, setHiddenCurves] = useState(() => new Set<string>())
   // A/B 点存的是 x 轴秒数而不是数组下标：滚动窗口会裁掉旧点，下标会漂。
   const [marks, setMarks] = useState<{ a: number | null; b: number | null }>({ a: null, b: null })
   const marksRef = useRef(marks)
@@ -52,6 +58,7 @@ export function Chart({ curves, xs, ys, windowSeconds = 30, timeRange, onSelectR
   marksRef.current = marks
   xsRef.current = xs
   measureRef.current = measure
+  gapsRef.current = historyGaps
   const historical = timeRange !== undefined
   const selectable = onSelectRange !== undefined
 
@@ -59,7 +66,7 @@ export function Chart({ curves, xs, ys, windowSeconds = 30, timeRange, onSelectR
     selection.current = onSelectRange
   }, [onSelectRange])
   // 用序列化后的定义当依赖，避免每次渲染都重建，同时颜色/名称变化仍能感知。
-  const curveKey = curves.map((c) => `${c.label}|${c.color}|${c.unit ?? ''}`).join(';')
+  const curveKey = JSON.stringify(curves.map(({ id, label, color, unit }) => [id, label, color, unit]))
 
   useEffect(() => {
     const el = host.current
@@ -68,8 +75,9 @@ export function Chart({ curves, xs, ys, windowSeconds = 30, timeRange, onSelectR
     const width = el.clientWidth || 800
     lastWidth.current = width
 
-    const axisColor = '#8b95a3'
-    const gridColor = '#222a34'
+    const theme = getComputedStyle(el)
+    const axisColor = theme.getPropertyValue('--text-dim').trim()
+    const gridColor = theme.getPropertyValue('--chart-grid').trim()
     const opts: uPlot.Options = {
       width,
       height,
@@ -119,7 +127,6 @@ export function Chart({ curves, xs, ys, windowSeconds = 30, timeRange, onSelectR
         ready: [(chart) => {
           chart.over.addEventListener('click', (event) => {
             if (!measureRef.current) return
-            if ((event.target as HTMLElement | null)?.closest('.u-legend')) return
             // 优先吸附到最近的原始采样，和旧工具的测量手感一致。
             const index = chart.cursor.idx
             const list = xsRef.current
@@ -134,10 +141,7 @@ export function Chart({ curves, xs, ys, windowSeconds = 30, timeRange, onSelectR
           })
         }],
       },
-      legend: {
-        live: false,
-        mount: (chart, legend) => chart.over.append(legend),
-      },
+      legend: { show: false },
       scales: {
         x: { time: false },
         y: { range: !autoY && yMin !== undefined && yMax !== undefined ? [yMin, yMax] : undefined },
@@ -157,8 +161,12 @@ export function Chart({ curves, xs, ys, windowSeconds = 30, timeRange, onSelectR
         ...curves.map((c) => ({
           label: c.unit ? `${c.label}（${c.unit}）` : c.label,
           stroke: c.color,
+          show: !hiddenCurves.has(c.id),
           width: 1.5,
-          spanGaps: historical,
+          gaps: (chart: uPlot, series: number, _first: number, _last: number, nullGaps: uPlot.Series.Gaps): uPlot.Series.Gaps => historical
+            ? (gapsRef.current?.[series - 1] ?? []).map(([from, to]) =>
+              [chart.valToPos(from, 'x', true), chart.valToPos(to, 'x', true)])
+            : nullGaps,
           points: { show: false },
         })),
       ],
@@ -190,13 +198,20 @@ export function Chart({ curves, xs, ys, windowSeconds = 30, timeRange, onSelectR
     const right = Math.max(windowSeconds, xs[xs.length - 1] ?? 0)
     const min = timeRange?.[0] ?? right - windowSeconds
     const end = timeRange?.[1] ?? right
-    const yRange = autoY ? autoRange(ys, xs, min, end) : null
+    const visibleRows = autoY && hiddenCurves.size
+      ? ys.filter((_, i) => !hiddenCurves.has(curves[i].id))
+      : ys
+    const yRange = autoY ? autoRange(visibleRows, xs, min, end) : null
     chart.batch(() => {
       chart.setData([xs, ...curves.map((_, i) => ys[i] ?? [])] as uPlot.AlignedData, false)
+      curves.forEach((curve, i) => {
+        const show = !hiddenCurves.has(curve.id)
+        if (chart.series[i + 1].show !== show) chart.setSeries(i + 1, { show }, false)
+      })
       chart.setScale('x', { min, max: end === min ? min + 1 : end })
       if (yRange) chart.setScale('y', yRange)
     })
-  }, [xs, ys, curves, windowSeconds, timeRange, autoY])
+  }, [xs, ys, curves, windowSeconds, timeRange, autoY, historyGaps, hiddenCurves])
 
   // 标记变化或切换测量模式时，uPlot 不会自己重画。
   useEffect(() => {
@@ -212,31 +227,43 @@ export function Chart({ curves, xs, ys, windowSeconds = 30, timeRange, onSelectR
   const aIndex = marks.a != null ? nearestIndex(xs, marks.a) : -1
   const bIndex = marks.b != null ? nearestIndex(xs, marks.b) : -1
 
+  function toggleCurve(id: string) {
+    setHiddenCurves((previous) => {
+      const next = new Set(previous)
+      if (!next.delete(id)) next.add(id)
+      return next
+    })
+  }
+
   return (
     <div className="chart-block">
-      <div ref={host} className="chart-host" style={{ height }} />
-      <div className="chart-readout">
-        {runtime && <span className="chart-readout-time">运行 {runtime}</span>}
-        {at !== undefined && (
-          <span className="chart-readout-time">
-            {cursor !== null ? '光标' : '最新'} {formatDuration(at)}
-          </span>
-        )}
+      <div className="chart-legend" role="group" aria-label="曲线显示">
         {curves.map((curve, i) => {
           const value = index >= 0 ? ys[i]?.[index] : null
           return (
-            <span className="chart-readout-item" key={`${curve.label}:${i}`}>
-              <i style={{ background: curve.color }} />
-              {curve.label}:{' '}
-              <strong>
+            <button type="button" className="legend-button" key={curve.id}
+              aria-pressed={!hiddenCurves.has(curve.id)}
+              aria-label={curve.label}
+              aria-describedby={`${readoutId}-${i}`}
+              onClick={() => toggleCurve(curve.id)}>
+              <span className="legend-line" style={{ color: curve.color }} aria-hidden="true" />
+              <span className="legend-label">{curve.label}</span>
+              <strong id={`${readoutId}-${i}`}>
                 {value == null || !Number.isFinite(value)
-                  ? '--'
+                  ? '—'
                   : `${value.toFixed(curve.decimals ?? 2)}${unitSuffix(curve.unit)}`}
               </strong>
-            </span>
+            </button>
           )
         })}
       </div>
+      <div ref={host} className="chart-host" style={{ height }} />
+      {(runtime || at !== undefined) && (
+        <div className="chart-readout">
+          {runtime && <span>运行 {runtime}</span>}
+          {at !== undefined && <span>{cursor !== null ? '光标' : '最新'} {formatDuration(at)}</span>}
+        </div>
+      )}
       {measure && marks.a != null && (
         <div className="chart-measure">
           <span>A {formatDuration(marks.a)}</span>
@@ -249,7 +276,7 @@ export function Chart({ curves, xs, ys, windowSeconds = 30, timeRange, onSelectR
               ? to - from
               : null
             return (
-              <span className="chart-readout-item" key={`measure-${curve.label}:${i}`}>
+              <span className="chart-readout-item" key={curve.id}>
                 <i style={{ background: curve.color }} />
                 {curve.label} Δ{' '}
                 <strong>
@@ -260,7 +287,7 @@ export function Chart({ curves, xs, ys, windowSeconds = 30, timeRange, onSelectR
               </span>
             )
           })}
-          <button type="button" onClick={() => setMarks({ a: null, b: null })}>清除 A/B</button>
+          <ActionButton icon="close" onClick={() => setMarks({ a: null, b: null })}>清除 A/B</ActionButton>
         </div>
       )}
     </div>

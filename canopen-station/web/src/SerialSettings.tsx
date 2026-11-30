@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { ActionButton, Checkbox } from './Controls'
 import { useSerialStatus } from './serial'
 
 const COMMON_BAUDS = [9_600, 19_200, 38_400, 57_600, 115_200, 230_400, 460_800, 921_600]
@@ -73,14 +74,13 @@ export function SerialSettings() {
             ))}
           </select>
         </label>
-        <label>
-          <input type="checkbox" checked={hideSystem}
-            onChange={(event) => setHideSystem(event.target.checked)} /> 自动屏蔽系统 tty 串口
-        </label>
-        <button type="button" disabled={busy || !editable || !path}
+        <Checkbox checked={hideSystem} onChange={(event) => setHideSystem(event.target.checked)}>
+          自动屏蔽系统 tty 串口
+        </Checkbox>
+        <ActionButton tone="primary" disabled={busy || !editable || !path}
           onClick={() => void apply(path, baud)}>
           {status?.connected ? '重新连接' : '连接'}
-        </button>
+        </ActionButton>
         <button type="button" disabled={busy || !editable || !status?.connected}
           onClick={() => void apply(null, baud)}>断开 UART</button>
       </div>

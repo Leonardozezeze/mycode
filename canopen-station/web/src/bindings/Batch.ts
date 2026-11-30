@@ -12,4 +12,4 @@ export type Batch = { t: "batch", timeMs: number, values: Array<number | null>, 
  * 用 `Vec<Vec<_>>` 而不是 `[Option<f64>; 4]`，JSON 形状不变，
  * 但生成的 TS 类型更直白（`Array<Array<number | null>>`）。
  */
-aggregates: Array<Array<number | null>>, };
+aggregates: Array<Array<number | null>>, revision: number, };

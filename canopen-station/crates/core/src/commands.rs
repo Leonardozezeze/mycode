@@ -1,5 +1,5 @@
 use std::{
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -12,16 +12,23 @@ use canopen_rs::{
 };
 use serde::{Deserialize, Serialize};
 use socketcan::{tokio::CanSocket, CanFrame, Frame};
-use station_protocol::{codec::pack_fields, CommandDefinition, CommandKind, ProjectConfig};
+use station_protocol::{CommandDefinition, CommandKind, ProjectConfig};
 use tokio::task::JoinHandle;
 
 use crate::{diagnostics, serial_link, AppState};
 
-type ApiError = (StatusCode, String);
+pub(crate) type ApiError = (StatusCode, String);
+
+struct PeriodicSync {
+    task: JoinHandle<()>,
+    period_ms: u32,
+    overflow: u32,
+    reason: Arc<Mutex<Option<String>>>,
+}
 
 #[derive(Default)]
 pub struct Control {
-    sync: Option<JoinHandle<()>>,
+    sync: Option<PeriodicSync>,
     pub(crate) link: Option<crate::can_link::Connection>,
 }
 
@@ -41,24 +48,26 @@ impl Control {
     }
 
     pub async fn stop(&mut self) -> bool {
-        if let Some(task) = self.sync.take() {
-            let active = !task.is_finished();
-            task.abort();
-            let _ = task.await;
+        if let Some(sync) = self.sync.take() {
+            let active = !sync.task.is_finished();
+            sync.task.abort();
+            let _ = sync.task.await;
             return active;
         }
         false
     }
 
     fn syncing(&self) -> bool {
-        self.sync.as_ref().is_some_and(|task| !task.is_finished())
+        self.sync
+            .as_ref()
+            .is_some_and(|sync| !sync.task.is_finished())
     }
 }
 
 impl Drop for Control {
     fn drop(&mut self) {
-        if let Some(task) = &self.sync {
-            task.abort();
+        if let Some(sync) = &self.sync {
+            sync.task.abort();
         }
     }
 }
@@ -68,16 +77,15 @@ impl Drop for Control {
 pub struct Request {
     id: String,
     revision: u64,
-    selected_node: Option<u8>,
     #[serde(default)]
     confirmed: bool,
 }
 
 #[derive(Serialize)]
 pub struct Outcome {
-    message: String,
+    pub(crate) message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    raw: Option<Vec<u8>>,
+    pub(crate) raw: Option<Vec<u8>>,
 }
 
 fn outcome(message: impl Into<String>) -> Json<Outcome> {
@@ -87,8 +95,22 @@ fn outcome(message: impl Into<String>) -> Json<Outcome> {
     })
 }
 
-fn invalid(message: &str) -> ApiError {
+pub(crate) fn invalid(message: &str) -> ApiError {
     (StatusCode::UNPROCESSABLE_ENTITY, message.to_owned())
+}
+
+pub(crate) fn check_revision(state: &AppState, expected: u64) -> Result<(), ApiError> {
+    let snapshot = state
+        .snapshot
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "无法读取采集状态".into()))?;
+    if snapshot.revision != expected {
+        return Err((
+            StatusCode::CONFLICT,
+            "CAN 接口或工程已切换，请重新确认".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub async fn execute(
@@ -130,13 +152,15 @@ pub async fn execute(
             "请确认目标和指令内容后再执行".into(),
         ));
     }
-    let target = || {
-        diagnostics::validate_node(if command.node == 0 {
-            request.selected_node.unwrap_or(0)
-        } else {
-            command.node
-        })
-    };
+    if command.node == 0
+        && matches!(
+            command.kind,
+            CommandKind::SdoRead | CommandKind::SdoWrite | CommandKind::Nmt | CommandKind::RpdoSend
+        )
+    {
+        return Err(invalid("请在模板的快捷指令中指定目标节点 ID（1–127）"));
+    }
+    let target = || diagnostics::validate_node(command.node);
     tracing::info!(id = %command.id, kind = ?command.kind, "执行快捷指令");
     // UART 指令走串口，与 CAN 连接状态无关，必须在 `control.socket()` 之前处理。
     if matches!(command.kind, CommandKind::UartText | CommandKind::UartHex) {
@@ -183,54 +207,33 @@ pub async fn execute(
             )))
         }
         CommandKind::Nmt => nmt_command(&state, &socket, target()?, command.nmt_command).await,
-        CommandKind::RpdoSend => send_rpdo(&state, &socket, target()?, &command).await,
-        CommandKind::SyncOnce => {
-            if control.syncing() {
-                return Err(invalid("请先停止周期 SYNC"));
-            }
-            send(&socket, 0x80, &[]).await?;
-            Ok(outcome("SYNC 已发送（无设备应答）"))
+        CommandKind::RpdoSend => {
+            crate::rpdo::send_shortcut(
+                &state,
+                &socket,
+                target()?,
+                command.pdo_number,
+                &command.field_values,
+            )
+            .await
         }
+        CommandKind::SyncOnce => sync_once(&control, &socket).await,
         CommandKind::SyncStart => {
-            if control.syncing() {
-                return Err(invalid("周期 SYNC 已运行"));
-            }
-            if command.sync_period_ms == 0 {
-                return Err(invalid("SYNC 周期必须大于 0"));
-            }
-            let period = Duration::from_millis(u64::from(command.sync_period_ms));
-            let mut counter = u8::try_from(command.sync_overflow)
-                .ok()
-                .and_then(|value| SyncCounter::new(value).ok())
-                .ok_or_else(|| invalid("SYNC 计数上限必须为 0 或 2–240"))?;
-            send_sync(&socket, &mut counter).await?;
-            control.sync = Some(tokio::spawn(async move {
-                let mut timer =
-                    tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-                timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                loop {
-                    timer.tick().await;
-                    if let Err((_, message)) = send_sync(&socket, &mut counter).await {
-                        tracing::warn!(%message, "周期 SYNC 停止");
-                        break;
-                    }
-                }
-            }));
-            Ok(outcome(format!(
-                "周期 SYNC 已启动 · {} ms",
-                command.sync_period_ms
-            )))
+            start_sync(
+                &state,
+                &mut control,
+                socket,
+                command.sync_period_ms,
+                command.sync_overflow,
+            )
+            .await
         }
-        CommandKind::SyncStop => Ok(outcome(if control.stop().await {
-            "周期 SYNC 已停止"
-        } else {
-            "当前无周期 SYNC"
-        })),
+        CommandKind::SyncStop => Ok(stop_sync(&mut control).await),
         _ => Err((StatusCode::NOT_IMPLEMENTED, "该指令类型暂未接入".into())),
     }
 }
 
-async fn send(socket: &Arc<CanSocket>, id: u32, payload: &[u8]) -> Result<(), ApiError> {
+pub(crate) async fn send(socket: &Arc<CanSocket>, id: u32, payload: &[u8]) -> Result<(), ApiError> {
     let frame = CanFrame::from_raw_id(id, payload).ok_or_else(|| invalid("无效的 CAN 发送帧"))?;
     tokio::time::timeout(Duration::from_secs(1), socket.write_frame(frame))
         .await
@@ -242,6 +245,163 @@ async fn send_sync(socket: &Arc<CanSocket>, counter: &mut SyncCounter) -> Result
     match counter.advance() {
         Some(value) => send(socket, 0x80, &sync::encode_counter(value)).await,
         None => send(socket, 0x80, &[]).await,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "action",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+enum SyncAction {
+    Once,
+    Start { period_ms: u32, overflow: u32 },
+    Stop,
+}
+
+#[derive(Deserialize)]
+pub struct SyncRequest {
+    revision: u64,
+    #[serde(default)]
+    confirmed: bool,
+    #[serde(flatten)]
+    action: SyncAction,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncStatus {
+    running: bool,
+    period_ms: Option<u32>,
+    overflow: Option<u32>,
+    reason: Option<String>,
+}
+
+pub async fn sync_status(State(state): State<AppState>) -> Result<Json<SyncStatus>, ApiError> {
+    let control = state
+        .control
+        .try_lock()
+        .map_err(|_| (StatusCode::CONFLICT, "有 CAN 操作正在执行".into()))?;
+    let sync = control.sync.as_ref();
+    Ok(Json(SyncStatus {
+        running: control.syncing(),
+        period_ms: sync.map(|sync| sync.period_ms),
+        overflow: sync.map(|sync| sync.overflow),
+        reason: sync.and_then(|sync| sync.reason.lock().ok().and_then(|reason| reason.clone())),
+    }))
+}
+
+pub async fn execute_sync(
+    State(state): State<AppState>,
+    Json(request): Json<SyncRequest>,
+) -> Result<Json<Outcome>, ApiError> {
+    diagnostics::require_local(&state)?;
+    if !request.confirmed {
+        return Err((StatusCode::PRECONDITION_FAILED, "请确认 SYNC 操作".into()));
+    }
+    let mut control = state
+        .control
+        .try_lock()
+        .map_err(|_| (StatusCode::CONFLICT, "有 CAN 操作正在执行".into()))?;
+    check_revision(&state, request.revision)?;
+    match request.action {
+        SyncAction::Stop => Ok(stop_sync(&mut control).await),
+        SyncAction::Once => sync_once(&control, &control.socket()?).await,
+        SyncAction::Start {
+            period_ms,
+            overflow,
+        } => {
+            if !(1..=60_000).contains(&period_ms) {
+                return Err(invalid("SYNC 周期需为 1–60000 ms"));
+            }
+            let socket = control.socket()?;
+            start_sync(&state, &mut control, socket, period_ms, overflow).await
+        }
+    }
+}
+
+async fn sync_once(control: &Control, socket: &Arc<CanSocket>) -> Result<Json<Outcome>, ApiError> {
+    if control.syncing() {
+        return Err(invalid("请先停止周期 SYNC"));
+    }
+    send(socket, 0x80, &[]).await?;
+    tracing::info!("单次 SYNC 已发送");
+    Ok(outcome("SYNC 已发送（无设备应答）"))
+}
+
+async fn start_sync(
+    state: &AppState,
+    control: &mut Control,
+    socket: Arc<CanSocket>,
+    period_ms: u32,
+    overflow: u32,
+) -> Result<Json<Outcome>, ApiError> {
+    if control.syncing() {
+        return Err(invalid("周期 SYNC 已运行"));
+    }
+    if period_ms == 0 {
+        return Err(invalid("SYNC 周期必须大于 0"));
+    }
+    let period = Duration::from_millis(u64::from(period_ms));
+    let mut counter = u8::try_from(overflow)
+        .ok()
+        .and_then(|value| SyncCounter::new(value).ok())
+        .ok_or_else(|| invalid("SYNC 计数上限必须为 0 或 2–240"))?;
+    let mut external = state
+        .monitor
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "诊断状态不可用".into()))?
+        .external_sync
+        .subscribe();
+    let recent = |last: Instant| last.elapsed() < (period * 2).max(Duration::from_secs(1));
+    if external.borrow_and_update().is_some_and(recent) {
+        return Err(invalid("总线上近期已收到其他 SYNC，请确认生产者"));
+    }
+    tokio::select! {
+        biased;
+        _ = external.changed() => return Err(invalid("检测到其他 SYNC 生产者")),
+        result = send_sync(&socket, &mut counter) => result?,
+    }
+
+    let reason = Arc::new(Mutex::new(None));
+    let ended = reason.clone();
+    let task = tokio::spawn(async move {
+        let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let message = loop {
+            tokio::select! {
+                biased;
+                received = external.changed() => break match received {
+                    Ok(()) => "检测到其他 SYNC 生产者，周期 SYNC 已停止".into(),
+                    Err(_) => "诊断状态已关闭，周期 SYNC 已停止".into(),
+                },
+                result = async { timer.tick().await; send_sync(&socket, &mut counter).await } => {
+                    if let Err((_, message)) = result { break format!("周期 SYNC 发送失败：{message}"); }
+                }
+            }
+        };
+        tracing::warn!(%message, "周期 SYNC 已停止");
+        if let Ok(mut reason) = ended.lock() {
+            *reason = Some(message);
+        }
+    });
+    control.sync = Some(PeriodicSync {
+        task,
+        period_ms,
+        overflow,
+        reason,
+    });
+    tracing::info!(period_ms, overflow, "周期 SYNC 已启动");
+    Ok(outcome(format!("周期 SYNC 已启动 · {period_ms} ms")))
+}
+
+async fn stop_sync(control: &mut Control) -> Json<Outcome> {
+    if control.stop().await {
+        tracing::info!("周期 SYNC 已停止");
+        outcome("周期 SYNC 已停止")
+    } else {
+        outcome("当前无周期 SYNC")
     }
 }
 
@@ -271,17 +431,7 @@ pub async fn execute_nmt(
         .control
         .try_lock()
         .map_err(|_| (StatusCode::CONFLICT, "有 CAN 操作正在执行".into()))?;
-    let revision = state
-        .snapshot
-        .lock()
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "无法读取采集状态".into()))?
-        .revision;
-    if revision != request.revision {
-        return Err((
-            StatusCode::CONFLICT,
-            "CAN 接口或工程已切换，请重新确认".into(),
-        ));
-    }
+    check_revision(&state, request.revision)?;
     let node = diagnostics::validate_node(request.node)?;
     tracing::info!(node = node.raw(), command = request.command, "发送 NMT");
     let socket = control.socket()?;
@@ -320,70 +470,6 @@ async fn nmt_command(
         "节点 0x{:02X} · NMT 已发送，2 秒内未收到目标状态心跳",
         node.raw()
     )))
-}
-
-async fn send_rpdo(
-    state: &AppState,
-    socket: &Arc<CanSocket>,
-    node: NodeId,
-    command: &CommandDefinition,
-) -> Result<Json<Outcome>, ApiError> {
-    let number = command
-        .pdo_number
-        .checked_add(1)
-        .and_then(|number| u8::try_from(number).ok())
-        .filter(|number| (1..=4).contains(number))
-        .ok_or_else(|| invalid("请选择 RPDO1–4"))?;
-    if !diagnostics::operational(state, node.raw()) {
-        return Err(invalid("RPDO 需要节点处于运行状态，并且心跳有效"));
-    }
-    let mapping = diagnostics::pdo_mapping(state, socket, node, number, true).await?;
-    if mapping.raw_cob_id & 0xbfff_f800 != 0
-        || mapping.raw_cob_id & 0x7ff == 0
-        || mapping.fields.is_empty()
-    {
-        return Err(invalid("RPDO 映射为空、被禁用或不是标准帧"));
-    }
-    let values: Vec<u64> = command
-        .field_values
-        .iter()
-        .map(|value| {
-            let value = value.trim();
-            match value
-                .strip_prefix("0x")
-                .or_else(|| value.strip_prefix("0X"))
-            {
-                Some(hex) => u64::from_str_radix(hex, 16),
-                None => value.parse(),
-            }
-            .map_err(|_| invalid("RPDO 字段值需为非负整数"))
-        })
-        .collect::<Result<_, _>>()?;
-    let fields: Vec<_> = mapping
-        .fields
-        .iter()
-        .map(|field| (u32::from(field.offset), u32::from(field.bits)))
-        .collect();
-    let len = fields
-        .iter()
-        .map(|(offset, bits)| offset + bits)
-        .max()
-        .unwrap_or(0)
-        .div_ceil(8) as usize;
-    let payload = pack_fields(&fields, &values, len)
-        .ok_or_else(|| invalid("字段数量或位宽与 RPDO 映射不符"))?;
-    if !diagnostics::operational(state, node.raw()) {
-        return Err(invalid("节点已退出运行状态或心跳超时"));
-    }
-    let id = mapping.raw_cob_id & 0x7ff;
-    send(socket, id, &payload).await?;
-    Ok(Json(Outcome {
-        message: format!(
-            "节点 0x{:02X} · RPDO{number} 已发送 · COB-ID 0x{id:03X}",
-            node.raw()
-        ),
-        raw: Some(payload),
-    }))
 }
 
 /// UART 指令载荷。HEX 允许空格或逗号分隔；文本按 UTF-8 编码，

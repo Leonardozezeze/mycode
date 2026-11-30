@@ -33,11 +33,11 @@ pub mod wire;
 
 pub use codec::{decode_field, extract_field, pack_fields, value_to_f64, DataType, Value};
 pub use config::{
-    ChartDefinition, CommandDefinition, CommandKind, DeviceRef, ProjectConfig, SignalAddress,
-    SignalDefinition, SignalSource, StatusAggregate, StatusCardDefinition, ValueMapping,
-    CURRENT_FORMAT,
+    ChartDefinition, CommandDefinition, CommandKind, DerivedOperand, DerivedOperation,
+    DerivedSignal, DeviceRef, ProjectConfig, SignalAddress, SignalDefinition, SignalSource,
+    StatusAggregate, StatusCardDefinition, ValueMapping, CURRENT_FORMAT,
 };
-pub use wire::{Batch, Hello, SignalMeta, Stats};
+pub use wire::{Batch, Hello, RecordingStatus, SignalMeta, Stats};
 
 // ── CANopen 数值的 JSON 表示 ────────────────────────────────────────────────
 // 配置文件是要给人手改的，所以 index / subindex / node / dataType 一律写成
@@ -89,11 +89,12 @@ pub(crate) mod heximpl {
         }
 
         fn visit_u64<E: de::Error>(self, v: u64) -> Result<T, E> {
-            T::try_from(v as u32).map_err(|e| E::custom(e.to_string()))
+            let value = u32::try_from(v).map_err(E::custom)?;
+            T::try_from(value).map_err(E::custom)
         }
 
         fn visit_i64<E: de::Error>(self, v: i64) -> Result<T, E> {
-            self.visit_u64(v.max(0) as u64)
+            self.visit_u64(u64::try_from(v).map_err(E::custom)?)
         }
     }
 

@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from 'react'
+import { ActionButton, Checkbox } from './Controls'
 import type { ProjectCommand } from './station'
 import { NMT_MODES } from './nmt'
 
@@ -45,7 +46,7 @@ export function readCommand(data: FormData, id: string, previous?: CommandDraft)
     confirmText: formText(data, 'confirmText'),
   }
   if (!isSync(kind) && !isUart(kind)) {
-    command.node = hex(integer(formText(data, 'commandNode'), 0, 127, '节点 ID'), 2)
+    command.node = hex(integer(formText(data, 'commandNode'), 1, 127, '节点 ID'), 2)
   }
   if (isSdo(kind)) {
     const index = formText(data, 'commandIndex')
@@ -104,7 +105,7 @@ export function TemplateCommandForm({ command, onSubmit, onCancel }: {
       <label>类型 <select name="kind" value={kind} onChange={(event) => setKind(event.target.value as Kind)}>
         {Object.entries(KINDS).map(([value, title]) => <option key={value} value={value}>{title}</option>)}
       </select></label>
-      {!sync && !uart && <label>目标节点 ID <input name="commandNode" required defaultValue={command?.node ?? '0'} placeholder="0 表示使用当前节点" /></label>}
+      {!sync && !uart && <label>目标节点 ID <input name="commandNode" required defaultValue={Number(command?.node) ? command?.node : ''} placeholder="例如 0x10" /></label>}
       {isSdo(kind) && <>
         <label>Index <input name="commandIndex" required defaultValue={command?.index ?? '0x1000'} /></label>
         <label>Subindex <input name="commandSubindex" required defaultValue={command?.subindex ?? 0} /></label>
@@ -128,15 +129,15 @@ export function TemplateCommandForm({ command, onSubmit, onCancel }: {
           <input name="payload" required defaultValue={command?.payload ?? ''}
             placeholder={kind === 'uartHex' ? '例如 AA 55 01' : '例如 automode on'} />
         </label>
-        {kind === 'uartText' && <label>
-          <input type="checkbox" name="appendNewline" defaultChecked={command?.appendNewline !== false} /> 末尾追加换行
-        </label>}
+        {kind === 'uartText' && (
+          <Checkbox name="appendNewline" defaultChecked={command?.appendNewline !== false}>末尾追加换行</Checkbox>
+        )}
       </>}
-      <label key={kind}><input type="checkbox" name="requireConfirm" defaultChecked={kind !== 'sdoRead' || command?.requireConfirm === true}
-        disabled={kind !== 'sdoRead'} /> 执行前确认</label>
+      <Checkbox key={kind} name="requireConfirm" defaultChecked={kind !== 'sdoRead' || command?.requireConfirm === true}
+        disabled={kind !== 'sdoRead'}>执行前确认</Checkbox>
       <label>确认提示 <input name="confirmText" defaultValue={command?.confirmText ?? ''} /></label>
       <div className="project-actions">
-        <button type="submit">存入草稿</button>
+        <ActionButton type="submit" tone="primary">存入草稿</ActionButton>
         <button type="button" onClick={onCancel}>取消</button>
       </div>
     </form>

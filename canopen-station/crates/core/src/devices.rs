@@ -8,10 +8,13 @@
 
 use std::{
     collections::{BTreeSet, HashMap},
-    fs,
+    fs::{self, File, OpenOptions},
     io::{self, Cursor, Read, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
     time::Duration,
 };
 
@@ -25,7 +28,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use station_protocol::DeviceRef;
 
-use crate::{eds, AppState};
+use crate::{diagnostics, eds, AppState};
 
 type ApiError = (StatusCode, String);
 
@@ -78,6 +81,28 @@ struct LibraryFile {
     devices: Vec<Device>,
     #[serde(default)]
     bindings: Vec<Binding>,
+}
+
+impl LibraryFile {
+    fn device_at(&self, interface: &str, node: u8) -> Option<&Device> {
+        let binding = self
+            .bindings
+            .iter()
+            .find(|item| item.interface == interface && item.node == node)?;
+        self.devices.iter().find(|item| item.id == binding.device)
+    }
+
+    fn device_with_identity(&self, vendor: Option<u32>, product: Option<u32>) -> Option<&Device> {
+        let vendor = vendor.filter(|value| *value != 0)?;
+        let product = product.filter(|value| *value != 0)?;
+        self.devices
+            .iter()
+            .find(|device| device.vendor_id == Some(vendor) && device.product_code == Some(product))
+    }
+}
+
+fn already_registered(device: &Device) -> String {
+    format!("设备「{}」已入库，请复用已有档案", device.name)
 }
 
 /// 设备库列表里附带 EDS 解析状态，不影响存储格式。
@@ -241,7 +266,11 @@ impl DeviceStore {
                 .and_then(|()| file.sync_all())
                 .map_err(|error| format!("写入设备库失败：{error}"))?;
         }
-        fs::rename(&temporary, &self.path).map_err(|error| format!("替换设备库失败：{error}"))
+        if let Err(error) = fs::rename(&temporary, &self.path) {
+            let _ = fs::remove_file(temporary);
+            return Err(format!("替换设备库失败：{error}"));
+        }
+        Ok(())
     }
 
     pub fn find(&self, id: &str) -> Option<Device> {
@@ -288,9 +317,7 @@ impl DeviceStore {
                         zip.write_all(&data)
                             .map_err(|error| format!("打包 EDS 失败：{error}"))?;
                     }
-                    Err(error) => {
-                        tracing::warn!(%error, eds, "导出设备库时跳过缺失的 EDS");
-                    }
+                    Err(error) => return Err(format!("读取 EDS {eds} 失败：{error}")),
                 }
             }
             zip.finish()
@@ -307,26 +334,33 @@ impl DeviceStore {
         let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
             .map_err(|error| format!("读取压缩包失败：{error}"))?;
         let mut library_text = None;
-        let mut eds_files: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut eds_files = HashMap::new();
         let mut total = 0usize;
         for index in 0..archive.len() {
-            let mut entry = archive
+            let entry = archive
                 .by_index(index)
                 .map_err(|error| format!("读取压缩包失败：{error}"))?;
             if entry.is_dir() {
                 continue;
             }
             let name = entry.name().to_owned();
-            let size = entry.size() as usize;
+            let size = usize::try_from(entry.size()).map_err(|_| "压缩包解压后过大")?;
             total = total.saturating_add(size);
             if total > MAX_ARCHIVE_BYTES {
                 return Err("压缩包解压后过大".into());
             }
             if name == "devices.json" {
+                if library_text.is_some() {
+                    return Err("压缩包里有重复的 devices.json".into());
+                }
                 let mut text = String::new();
                 entry
+                    .take(size as u64 + 1)
                     .read_to_string(&mut text)
                     .map_err(|error| format!("读取 devices.json 失败：{error}"))?;
+                if text.len() != size {
+                    return Err("devices.json 与压缩包声明的大小不符".into());
+                }
                 library_text = Some(text);
             } else if let Some(rest) = name.strip_prefix("eds/") {
                 let safe = !rest.is_empty()
@@ -339,9 +373,15 @@ impl DeviceStore {
                 }
                 let mut data = Vec::with_capacity(size);
                 entry
+                    .take(size as u64 + 1)
                     .read_to_end(&mut data)
                     .map_err(|error| format!("读取 EDS {rest} 失败：{error}"))?;
-                eds_files.push((rest.to_owned(), data));
+                if data.len() != size {
+                    return Err(format!("EDS {rest} 与压缩包声明的大小不符"));
+                }
+                if eds_files.insert(rest.to_owned(), data).is_some() {
+                    return Err(format!("压缩包里有重复的 EDS：{rest}"));
+                }
             }
         }
         let text = library_text.ok_or_else(|| "压缩包里没有 devices.json".to_string())?;
@@ -363,22 +403,63 @@ impl DeviceStore {
         {
             return Err(format!("绑定引用了不存在的设备 {}", binding.device));
         }
+        let mut referenced = BTreeSet::new();
+        let mut status = HashMap::new();
         for device in &next.devices {
             if let Some(eds) = device.eds.as_deref() {
                 if Path::new(eds).file_name().and_then(|name| name.to_str()) != Some(eds) {
                     return Err(format!("设备 {} 的 EDS 文件名不合法", device.id));
                 }
+                let data = eds_files
+                    .get(eds)
+                    .ok_or_else(|| format!("压缩包里缺少 EDS：{eds}"))?;
+                let parsed = eds::parse(&eds::decode(data))
+                    .map_err(|error| format!("EDS {eds} 解析失败：{error}"))?;
+                status.insert(
+                    device.id.clone(),
+                    EdsStatus {
+                        objects: Some(parsed.entries.len()),
+                        error: None,
+                    },
+                );
+                referenced.insert(eds.to_owned());
             }
         }
-        fs::create_dir_all(&self.eds_dir).map_err(|error| format!("创建 EDS 目录失败：{error}"))?;
-        for (name, data) in eds_files {
-            fs::write(self.eds_dir.join(&name), data)
-                .map_err(|error| format!("写入 EDS {name} 失败：{error}"))?;
-        }
         let mut library = self.lock();
+        let mut staged = Vec::new();
+        let result = (|| {
+            fs::create_dir_all(&self.eds_dir)
+                .map_err(|error| format!("创建 EDS 目录失败：{error}"))?;
+            let mut filenames = HashMap::new();
+            for name in referenced {
+                let filename = stage_eds(&self.eds_dir, &name, &eds_files[&name], &mut staged)
+                    .map_err(|error| format!("保存 EDS {name} 失败：{error}"))?;
+                filenames.insert(name, filename);
+            }
+            for device in &mut next.devices {
+                if let Some(name) = &mut device.eds {
+                    *name = filenames[name].clone();
+                }
+                device.vendor_id = device.vendor_id.filter(|value| *value != 0);
+                device.product_code = device.product_code.filter(|value| *value != 0);
+            }
+            if !staged.is_empty() {
+                File::open(&self.eds_dir)
+                    .and_then(|dir| dir.sync_all())
+                    .map_err(|error| format!("同步 EDS 目录失败：{error}"))?;
+            }
+            // 先写入新 EDS，原文件保持可用。替换 JSON 后，新文件才对设备库可见。
+            self.save(&next)
+        })();
+        if let Err(error) = result {
+            for path in staged {
+                if let Err(error) = fs::remove_file(&path) {
+                    tracing::warn!(%error, path = %path.display(), "清理未提交的 EDS 失败");
+                }
+            }
+            return Err(error);
+        }
         *library = next;
-        self.save(&library)?;
-        let status = status_map(&self.eds_dir, &library);
         let view = build_view(&library, &status);
         *self
             .status
@@ -397,8 +478,21 @@ impl DeviceStore {
 
     /// 节点已绑定的设备；供节点信息显示设备库里的名称。
     pub fn bound_device(&self, interface: &str, node: u8) -> Option<Device> {
-        self.binding(interface, node)
-            .and_then(|binding| self.device(&binding.device))
+        self.resolve_binding(interface, node)
+            .and_then(|(_, device)| device)
+    }
+
+    fn resolve_binding(&self, interface: &str, node: u8) -> Option<(Binding, Option<Device>)> {
+        let library = self.lock();
+        let binding = library
+            .bindings
+            .iter()
+            .find(|binding| binding.interface == interface && binding.node == node)?;
+        let device = library
+            .devices
+            .iter()
+            .find(|device| device.id == binding.device);
+        Some((binding.clone(), device.cloned()))
     }
 
     fn device(&self, id: &str) -> Option<Device> {
@@ -410,22 +504,19 @@ impl DeviceStore {
     }
 
     pub fn match_identity(&self, vendor_id: u32, product_code: u32) -> Option<Device> {
-        if vendor_id == 0 && product_code == 0 {
-            return None;
-        }
         self.lock()
-            .devices
-            .iter()
-            .find(|device| {
-                device.vendor_id == Some(vendor_id) && device.product_code == Some(product_code)
-            })
+            .device_with_identity(Some(vendor_id), Some(product_code))
             .cloned()
     }
 
     /// 自动匹配只补空缺，不覆盖人工绑定。
     pub fn bind_if_absent(&self, interface: &str, node: u8, device: &Device) {
         let mut library = self.lock();
-        if library
+        if !library.devices.iter().any(|current| {
+            current.id == device.id
+                && current.vendor_id == device.vendor_id
+                && current.product_code == device.product_code
+        }) || library
             .bindings
             .iter()
             .any(|binding| binding.interface == interface && binding.node == node)
@@ -550,7 +641,7 @@ impl DeviceStore {
         Ok(name)
     }
 
-    /// 导入/更新 EDS：有节点绑定时更新该设备，否则按身份或名称新建。
+    /// 显式选择设备或已绑定节点时更新 EDS，其他导入只新建档案。
     #[allow(clippy::too_many_arguments)]
     pub fn import_eds(
         &self,
@@ -567,42 +658,35 @@ impl DeviceStore {
         let parsed = eds::parse(text)?;
 
         let mut library = self.lock();
-        if let Some(id) = device_id {
-            if !library.devices.iter().any(|device| device.id == id) {
-                return Err("设备不存在".into());
-            }
-        }
-        let bound_id = node.and_then(|node| {
-            let interface = interface?;
-            library
-                .bindings
-                .iter()
-                .find(|binding| binding.interface == interface && binding.node == node)
-                .map(|binding| binding.device.clone())
-        });
-        let identity_id = match (parsed.device.vendor_id, parsed.device.product_id) {
-            (Some(vendor), Some(product)) => library
-                .devices
-                .iter()
-                .find(|device| {
-                    device.vendor_id == Some(vendor) && device.product_code == Some(product)
-                })
-                .map(|device| device.id.clone()),
-            _ => None,
-        };
-        let existing = device_id
-            .map(str::to_owned)
-            .or(bound_id)
-            .or(identity_id)
-            .and_then(|id| {
+        let existing = match device_id {
+            Some(id) => Some(
                 library
                     .devices
                     .iter()
                     .find(|device| device.id == id)
-                    .cloned()
-            });
-
-        let mut device = existing.unwrap_or_default();
+                    .ok_or("设备不存在")?,
+            ),
+            None => interface
+                .zip(node)
+                .and_then(|(interface, node)| library.device_at(interface, node)),
+        };
+        if existing.is_none() {
+            let duplicate = library
+                .device_with_identity(parsed.device.vendor_id, parsed.device.product_id)
+                .or_else(|| {
+                    library.devices.iter().find(|device| {
+                        device.eds.as_deref().is_some_and(|name| {
+                            Path::new(name).file_name().and_then(|file| file.to_str()) == Some(name)
+                                && fs::read(self.eds_dir.join(name))
+                                    .is_ok_and(|bytes| eds::decode(&bytes).lines().eq(text.lines()))
+                        })
+                    })
+                });
+            if let Some(device) = duplicate {
+                return Err(already_registered(device));
+            }
+        }
+        let mut device = existing.cloned().unwrap_or_default();
         if device.id.is_empty() {
             let fallback = name
                 .map(str::to_owned)
@@ -628,8 +712,16 @@ impl DeviceStore {
         }
         device.vendor_name = parsed.device.vendor_name.clone();
         device.product_name = parsed.device.product_name.clone();
-        device.vendor_id = parsed.device.vendor_id.filter(|value| *value != 0);
-        device.product_code = parsed.device.product_id.filter(|value| *value != 0);
+        device.vendor_id = parsed
+            .device
+            .vendor_id
+            .filter(|value| *value != 0)
+            .or(device.vendor_id);
+        device.product_code = parsed
+            .device
+            .product_id
+            .filter(|value| *value != 0)
+            .or(device.product_code);
         device.revision = parsed.device.revision;
         let eds_file = self.write_eds(&device.id, text)?;
         device.eds = Some(eds_file);
@@ -675,74 +767,23 @@ impl DeviceStore {
     pub fn create_device(
         &self,
         name: &str,
-        vendor_id: Option<u32>,
-        product_code: Option<u32>,
+        identity: diagnostics::Identity,
         revision: Option<u32>,
         device_type: Option<u32>,
         note: &str,
-        interface: Option<&str>,
-        node: Option<u8>,
+        interface: &str,
+        node: u8,
     ) -> Result<Device, String> {
         let name = name.trim();
         if name.is_empty() {
             return Err("设备名称不能为空".into());
         }
-        let vendor_id = vendor_id.filter(|value| *value != 0);
-        let product_code = product_code.filter(|value| *value != 0);
         let mut library = self.lock();
-        // 节点已经绑定设备时，这里只改名称/备注，不另建一台。
-        if let (Some(interface), Some(node)) = (interface, node) {
-            let bound = library
-                .bindings
-                .iter()
-                .find(|binding| binding.interface == interface && binding.node == node)
-                .map(|binding| binding.device.clone());
-            if let Some(bound) = bound {
-                if let Some(index) = library.devices.iter().position(|device| device.id == bound) {
-                    let mut device = library.devices[index].clone();
-                    device.name = name.to_owned();
-                    if !note.is_empty() {
-                        device.note = note.to_owned();
-                    }
-                    if device.vendor_id.is_none() {
-                        device.vendor_id = vendor_id;
-                    }
-                    if device.product_code.is_none() {
-                        device.product_code = product_code;
-                    }
-                    if device.revision.is_none() {
-                        device.revision = revision;
-                    }
-                    if device.device_type.is_none() {
-                        device.device_type = device_type;
-                    }
-                    library.devices[index] = device.clone();
-                    self.save(&library)?;
-                    return Ok(device);
-                }
-            }
-        }
-        // 同身份的设备已经存在时直接复用，避免重复建档。
-        if let (Some(vendor), Some(product)) = (vendor_id, product_code) {
-            let existing = library
-                .devices
-                .iter()
-                .find(|device| {
-                    device.vendor_id == Some(vendor) && device.product_code == Some(product)
-                })
-                .cloned();
-            if let Some(mut device) = existing {
-                device.name = name.to_owned();
-                if !note.is_empty() {
-                    device.note = note.to_owned();
-                }
-                if let Some(item) = library.devices.iter_mut().find(|item| item.id == device.id) {
-                    *item = device.clone();
-                }
-                // 节点原本就绑定到这台设备，绑定本身不需要改动。
-                self.save(&library)?;
-                return Ok(device);
-            }
+        let existing = library
+            .device_at(interface, node)
+            .or_else(|| library.device_with_identity(identity.vendor_id, identity.product_code));
+        if let Some(device) = existing {
+            return Err(already_registered(device));
         }
         let id = Self::unique_id(&library, name);
         let device = Device {
@@ -750,26 +791,24 @@ impl DeviceStore {
             name: name.to_owned(),
             vendor_name: None,
             product_name: None,
-            vendor_id,
-            product_code,
+            vendor_id: identity.vendor_id,
+            product_code: identity.product_code,
             revision,
             device_type,
             eds: None,
             note: note.to_owned(),
         };
         library.devices.push(device.clone());
-        if let (Some(interface), Some(node)) = (interface, node) {
-            library
-                .bindings
-                .retain(|binding| !(binding.interface == interface && binding.node == node));
-            library.bindings.push(Binding {
-                interface: interface.to_owned(),
-                node,
-                device: id,
-                note: String::new(),
-                confirmed: false,
-            });
-        }
+        library
+            .bindings
+            .retain(|binding| !(binding.interface == interface && binding.node == node));
+        library.bindings.push(Binding {
+            interface: interface.to_owned(),
+            node,
+            device: id,
+            note: String::new(),
+            confirmed: false,
+        });
         self.save(&library)?;
         Ok(device)
     }
@@ -797,8 +836,7 @@ impl DeviceStore {
     }
 
     pub fn resolve(&self, interface: &str, node: u8) -> DictionaryView {
-        let binding = self.binding(interface, node);
-        let Some(binding) = binding else {
+        let Some((binding, device)) = self.resolve_binding(interface, node) else {
             return DictionaryView {
                 device: None,
                 binding: None,
@@ -806,7 +844,6 @@ impl DeviceStore {
                 error: None,
             };
         };
-        let device = self.device(&binding.device);
         let Some(device) = device else {
             return DictionaryView {
                 device: None,
@@ -860,6 +897,39 @@ impl DeviceStore {
     }
 }
 
+fn stage_eds(
+    directory: &Path,
+    original: &str,
+    bytes: &[u8],
+    staged: &mut Vec<PathBuf>,
+) -> io::Result<String> {
+    static NEXT_IMPORT: AtomicU64 = AtomicU64::new(0);
+    let mut name = original.to_owned();
+    loop {
+        let path = directory.join(&name);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                staged.push(path);
+                file.write_all(bytes)?;
+                file.sync_all()?;
+                return Ok(name);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                if path
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64)
+                    && fs::read(path).is_ok_and(|existing| existing == bytes)
+                {
+                    return Ok(name);
+                }
+                let suffix = NEXT_IMPORT.fetch_add(1, Ordering::Relaxed);
+                name = format!(".station-import-{}-{suffix}.eds", std::process::id());
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn interface(state: &AppState) -> Option<String> {
     state
         .snapshot
@@ -889,17 +959,14 @@ pub async fn list(State(state): State<AppState>) -> Json<LibraryView> {
 pub struct CreateDeviceRequest {
     name: String,
     #[serde(default)]
-    vendor_id: Option<u32>,
-    #[serde(default)]
-    product_code: Option<u32>,
-    #[serde(default)]
     revision: Option<u32>,
     #[serde(default)]
     device_type: Option<u32>,
     #[serde(default)]
     note: String,
-    #[serde(default)]
-    node: Option<u8>,
+    node: u8,
+    interface: Option<String>,
+    generation: Option<u64>,
 }
 
 /// 发现未知设备时保存身份；EDS 之后再通过 import 更新。
@@ -908,31 +975,35 @@ pub async fn create(
     Json(request): Json<CreateDeviceRequest>,
 ) -> Result<Json<Device>, ApiError> {
     require_local(&state, "保存设备")?;
-    if let Some(node) = request.node {
-        if !(1..=127).contains(&node) {
-            return Err((
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "节点 ID 需在 1–127".into(),
-            ));
-        }
-    }
-    let interface = interface(&state);
-    let devices = state.devices.clone();
-    let device = tokio::task::spawn_blocking(move || {
-        devices.create_device(
-            &request.name,
-            request.vendor_id,
-            request.product_code,
-            request.revision,
-            request.device_type,
-            &request.note,
-            interface.as_deref(),
-            request.node,
+    let control = state.control.clone().try_lock_owned().map_err(|_| {
+        (
+            StatusCode::CONFLICT,
+            "有 CAN 操作正在执行，请稍后再试".into(),
         )
+    })?;
+    let device = tokio::task::spawn_blocking(move || {
+        let _control = control;
+        let (interface, presence) = diagnostics::online_node(
+            &state,
+            request.node,
+            request.interface.as_deref(),
+            request.generation,
+        )?;
+        state
+            .devices
+            .create_device(
+                &request.name,
+                presence.identity.unwrap_or_default(),
+                request.revision,
+                request.device_type,
+                &request.note,
+                &interface,
+                request.node,
+            )
+            .map_err(|error| (StatusCode::UNPROCESSABLE_ENTITY, error))
     })
     .await
-    .map_err(internal)?
-    .map_err(|error| (StatusCode::UNPROCESSABLE_ENTITY, error))?;
+    .map_err(internal)??;
     tracing::info!(device = %device.id, "保存设备到设备库");
     Ok(Json(device))
 }
@@ -986,6 +1057,8 @@ pub async fn import(
 #[serde(rename_all = "camelCase")]
 pub struct ExpectedDevice {
     node: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generation: Option<u64>,
     device: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     device_name: Option<String>,
@@ -1090,6 +1163,7 @@ pub async fn expected_status(State(state): State<AppState>) -> Json<DeviceStatus
             };
             ExpectedDevice {
                 node: reference.node,
+                generation: presence.map(|presence| presence.generation),
                 device: reference.device.clone(),
                 device_name: expected.as_ref().map(|device| device.name.clone()),
                 note: reference.note.clone(),
@@ -1346,7 +1420,11 @@ pub async fn remove_device(
         let eds_path = device.eds.and_then(|name| {
             let safe =
                 Path::new(&name).file_name().and_then(|file| file.to_str()) == Some(name.as_str());
-            safe.then(|| devices.eds_dir.join(&name))
+            let shared = library
+                .devices
+                .iter()
+                .any(|other| other.eds.as_deref() == Some(&name));
+            (safe && !shared).then(|| devices.eds_dir.join(&name))
         });
         devices.save(&library)?;
         devices
@@ -1441,6 +1519,51 @@ mod archive_tests {
         assert_eq!(view.devices[0].device.id, device.id);
         assert_eq!(view.devices[0].objects, Some(1));
         assert_eq!(target.resolve("vcan0", 16).entries.len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn archive_commit_failure_preserves_existing_eds_and_live_library() {
+        let root =
+            std::env::temp_dir().join(format!("station-devices-rollback-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let source = DeviceStore::load(root.join("source.json"), root.join("source-eds"));
+        let active_path = root.join("target.json");
+        let eds_path = root.join("target-eds");
+        let target = DeviceStore::load(active_path.clone(), eds_path.clone());
+        let incoming = "[1000]\nParameterName=Incoming\nDataType=7\nAccessType=ro\n";
+        let original = "[1000]\nParameterName=Original\nDataType=7\nAccessType=ro\n";
+        source
+            .import_eds("shared.eds", incoming, None, None, Some(17), Some("vcan0"))
+            .unwrap();
+        target
+            .import_eds("shared.eds", original, None, None, Some(16), Some("vcan0"))
+            .unwrap();
+        let archive = source.export_archive().unwrap();
+
+        let backup = root.join("saved-target.json");
+        fs::rename(&active_path, &backup).unwrap();
+        fs::create_dir(&active_path).unwrap();
+        assert!(target.import_archive(&archive).is_err());
+        assert_eq!(fs::read_dir(&eds_path).unwrap().count(), 1);
+        assert_eq!(
+            fs::read_to_string(eds_path.join("shared.eds")).unwrap(),
+            original
+        );
+        assert_eq!(target.resolve("vcan0", 16).entries[0].name, "Original");
+        assert!(target.binding("vcan0", 17).is_none());
+
+        fs::remove_dir(&active_path).unwrap();
+        fs::rename(backup, &active_path).unwrap();
+        target.import_archive(&archive).unwrap();
+        assert_eq!(
+            fs::read_to_string(eds_path.join("shared.eds")).unwrap(),
+            original
+        );
+        assert!(target.binding("vcan0", 16).is_none());
+        assert_eq!(target.resolve("vcan0", 17).entries[0].name, "Incoming");
+        let reloaded = DeviceStore::load(active_path, eds_path);
+        assert_eq!(reloaded.resolve("vcan0", 17).entries[0].name, "Incoming");
         let _ = fs::remove_dir_all(&root);
     }
 }

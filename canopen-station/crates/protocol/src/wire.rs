@@ -44,6 +44,8 @@ pub struct Batch {
     /// 用 `Vec<Vec<_>>` 而不是 `[Option<f64>; 4]`，JSON 形状不变，
     /// 但生成的 TS 类型更直白（`Array<Array<number | null>>`）。
     pub aggregates: Vec<Vec<Option<f64>>>,
+    #[ts(type = "number")]
+    pub revision: u64,
 }
 
 /// 周期统计，让前端能判断总线是否还在动。
@@ -55,8 +57,23 @@ pub struct Stats {
     #[ts(type = "\"stats\"")]
     pub kind: &'static str,
     #[ts(type = "number")]
+    pub revision: u64,
+    #[ts(type = "number")]
     pub frames: u64,
     pub hz: f64,
+    pub recording: RecordingStatus,
+}
+
+#[derive(Serialize, TS, Clone, Debug)]
+#[ts(export, export_to = "../../../web/src/bindings/")]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum RecordingStatus {
+    Disabled,
+    WaitingForCan,
+    WaitingForSignals,
+    WaitingForData,
+    Recording,
+    Failed { message: String },
 }
 
 /// WebSocket 建连后的第一条消息：接口、工程与通道顺序都在这里。
