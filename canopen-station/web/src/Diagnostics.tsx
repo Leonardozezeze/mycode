@@ -161,6 +161,7 @@ export function Diagnostics({ project, node, setNode, onBind, canInterface, revi
   const [pdo, setPdo] = useState('1')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [sdoOperation, setSdoOperation] = useState<'read' | 'write' | null>(null)
   const [value, setValue] = useState<(ReadResult & { address: string; node: number }) | null>(null)
   const [mappings, setMappings] = useState<MappingView[]>([])
   const [mappingPending, setMappingPending] = useState(false)
@@ -209,12 +210,19 @@ export function Diagnostics({ project, node, setNode, onBind, canInterface, revi
   // 设备明确说过“对象不存在”的条目，不再允许写。
   const missingObject = unsupported.has(currentKey)
   const writeAllowed = object?.access !== 'ro' && object?.access !== 'const' && !missingObject
+  const parsedIndex = Number(index)
+  const parsedSubindex = Number(subindex)
+  const targetAddress = Number.isInteger(parsedIndex) && parsedIndex >= 0 && parsedIndex <= 0xffff &&
+    Number.isInteger(parsedSubindex) && parsedSubindex >= 0 && parsedSubindex <= 0xff
+    ? objectAddress(parsedIndex, parsedSubindex) : `${index}:${subindex}`
+  const sdoWaiting = busy && sdoOperation !== null && !mappingPending && nmtPending === null
 
   function clearObjectResult() {
     setWriteText('')
     setValue(null)
     setWritten('')
     setError('')
+    setSdoOperation(null)
   }
 
   function editAddress(update: (value: string) => void, value: string) {
@@ -452,6 +460,7 @@ export function Diagnostics({ project, node, setNode, onBind, canInterface, revi
   function readObject(event: FormEvent) {
     event.preventDefault()
     if (!readAllowed || !canInterface) return
+    setSdoOperation('read')
     setValue(null)
     setWritten('')
     void run(async (id) => {
@@ -466,6 +475,7 @@ export function Diagnostics({ project, node, setNode, onBind, canInterface, revi
 
   function writeObject() {
     if (!writeAllowed || !writeText.trim() || !canInterface || revision === undefined) return
+    setSdoOperation('write')
     setValue(null)
     setWritten('')
     void run(async (id) => {
@@ -490,6 +500,7 @@ export function Diagnostics({ project, node, setNode, onBind, canInterface, revi
     savingNote.current = true
     setNoteBusy(true)
     setError('')
+    setSdoOperation(null)
     try {
       const response = await fetch('/api/canopen/node/note', {
         method: 'PUT',
@@ -820,70 +831,90 @@ export function Diagnostics({ project, node, setNode, onBind, canInterface, revi
             onUnbind={() => void unbindDictionary()}
             onPick={selectObject} />
           <div className="diagnostics-tool-stack">
-            <section ref={sdoEditor} tabIndex={-1} className="sdo-editor" aria-labelledby="sdo-editor-heading">
-              <h3 id="sdo-editor-heading">SDO 读写</h3>
-              {object && <p className="sdo-selected-object">
-                <strong>{object.name}</strong>
-                <span className="object-access">{accessLabel(object.access)}</span>
-              </p>}
-              <form id="sdo-read-form" className="sdo-address-fields" onSubmit={readObject}>
-                <label>索引 <input value={index} onChange={(event) => editAddress(setIndex, event.target.value)} disabled={busy} /></label>
-                <label>子索引 <input value={subindex} onChange={(event) => editAddress(setSubindex, event.target.value)} disabled={busy} /></label>
-                <label>数据类型 <select value={dataType} onChange={(event) => { setDataType(event.target.value); clearObjectResult() }} disabled={busy}>
-                  <option value="">原始字节</option>
-                  {TYPES.map(([code, name]) => <option key={code} value={code}>{name}</option>)}
-                </select></label>
-              </form>
-              <label className="sdo-write-field">写入值
-                <input className="sdo-write-value" value={writeText} disabled={busy || !writeAllowed}
-                  placeholder={dataType ? '按所选类型填写' : '例如 96 00'}
-                  onChange={(event) => setWriteText(event.target.value)} />
-              </label>
-              <div className="sdo-actions">
-                <ActionButton type="submit" form="sdo-read-form" tone="primary"
-                  disabled={busy || !canInterface || !readAllowed}>读取 SDO</ActionButton>
-                <ActionButton disabled={busy || !canInterface || !writeAllowed || !writeText.trim()}
-                  onClick={writeObject}>写入 SDO</ActionButton>
-              </div>
+          <section ref={sdoEditor} tabIndex={-1} className="sdo-editor" aria-labelledby="sdo-editor-heading">
+            <h3 id="sdo-editor-heading">SDO 读写</h3>
+            <p className="sdo-selected-object">
+              <strong>{object?.name ?? '自定义索引'}</strong>
+              <code>{targetAddress}</code>
+              <span className="object-access">{object ? accessLabel(object.access) : '自定义'}</span>
+            </p>
+            <form id="sdo-read-form" className="sdo-address-fields" onSubmit={readObject}>
+              <label>索引 <input value={index} onChange={(event) => editAddress(setIndex, event.target.value)} disabled={busy} /></label>
+              <label>子索引 <input value={subindex} onChange={(event) => editAddress(setSubindex, event.target.value)} disabled={busy} /></label>
+              <label>数据类型 <select value={dataType} onChange={(event) => { setDataType(event.target.value); clearObjectResult() }} disabled={busy}>
+                <option value="">原始字节</option>
+                {TYPES.map(([code, name]) => <option key={code} value={code}>{name}</option>)}
+              </select></label>
+            </form>
+            <label className="sdo-write-field">写入值
+              <input className="sdo-write-value" value={writeText} disabled={busy || !writeAllowed}
+                placeholder={dataType ? '按所选类型填写' : '例如 96 00'}
+                onChange={(event) => setWriteText(event.target.value)} />
+            </label>
+            <div className="sdo-actions">
+              <ActionButton type="submit" form="sdo-read-form" tone="primary"
+                disabled={busy || !canInterface || !readAllowed}>读取 SDO</ActionButton>
+              <ActionButton disabled={busy || !canInterface || !writeAllowed || !writeText.trim()}
+                onClick={writeObject}>写入 SDO</ActionButton>
+            </div>
+          </section>
+          <div className="sdo-response-slot" aria-live="polite">
+            <div className="sdo-result">
               {missingObject && (
                 <p className="hint">
                   设备对象字典中没有 {objectAddress(Number(index), Number(subindex))}
                   （SDO abort 0x06020000），已禁止写入。
                 </p>
               )}
-              {busy && !mappingPending && nmtPending === null && <p role="status">等待设备应答…</p>}
-              {error && <p role="alert">{error}</p>}
-              {written && <p className="sdo-result" role="status">{written}</p>}
-              {value && <div className="sdo-result" role="status">
+              {sdoWaiting && (
+                <p role="status"><strong>{sdoOperation === 'read' ? 'SDO读取' : 'SDO写入'}：</strong>等待设备应答…</p>
+              )}
+              {error && <p role="alert">
+                {sdoOperation && <strong>{sdoOperation === 'read' ? 'SDO读取' : 'SDO写入'}：</strong>}{error}
+              </p>}
+              {written && <p role="status"><strong>SDO写入：</strong>{written}</p>}
+              {value && <div className="sdo-response-value" role="status">
+                <strong>SDO读取：</strong>
                 <span className="hint">节点 0x{hex(value.node)} · {value.address}</span>
                 <code>{bytes(value.raw)}</code>
                 {value.value !== null && <strong>{value.value}</strong>}
               </div>}
-            </section>
-            <section className="pdo-editor" aria-labelledby="pdo-editor-heading">
+              {!missingObject && !sdoWaiting && !error && !written && !value && <p role="status">SDO：待读写</p>}
+            </div>
+          </div>
+          <section className="pdo-editor" aria-labelledby="pdo-editor-heading">
+            <div className="pdo-editor-head">
               <h3 id="pdo-editor-heading">PDO 映射</h3>
-              <div className="pdo-mapping-fields">
-                <label>方向 <select value={direction} onChange={(event) => setDirection(event.target.value as 'tpdo' | 'rpdo')} disabled={busy}>
-                  <option value="tpdo">TPDO</option><option value="rpdo">RPDO</option>
-                </select></label>
-                <label>PDO 编号 <input type="number" min="1" max="512" step="1"
-                  value={pdo} onChange={(event) => setPdo(event.target.value)} disabled={busy} /></label>
-              </div>
-              <div className="pdo-actions">
-                <ActionButton tone="primary" disabled={busy || !canInterface || !Number.isInteger(pdoNumber) || pdoNumber < 1 || pdoNumber > 512}
-                  onClick={readMapping}>读取映射</ActionButton>
-                <ActionButton disabled={busy || !canInterface} onClick={readAllMappings}>
-                  读取全部 {direction.toUpperCase()}1–4
-                </ActionButton>
-              </div>
-              {mappingPending && <p role="status">等待读取 PDO 映射…</p>}
-              {mappingError && <p role="alert">{mappingError}</p>}
-              {visibleMappings.length > 0 && (
-                <PdoMappings mappings={visibleMappings} revision={revision} entries={entries} project={project} onBind={onBind} />
-              )}
-            </section>
+              {nodeNumber >= 1 && nodeNumber <= 127 && <span className="hint">节点 <code>0x{hex(nodeNumber)}</code></span>}
+            </div>
+            <div className="pdo-mapping-fields">
+              <label>方向 <select value={direction} onChange={(event) => setDirection(event.target.value as 'tpdo' | 'rpdo')} disabled={busy}>
+                <option value="tpdo">TPDO</option><option value="rpdo">RPDO</option>
+              </select></label>
+              <label>PDO 编号 <input type="number" min="1" max="512" step="1"
+                value={pdo} onChange={(event) => setPdo(event.target.value)} disabled={busy} /></label>
+            </div>
+            <div className="pdo-actions">
+              <ActionButton tone="primary" disabled={busy || !canInterface || !Number.isInteger(pdoNumber) || pdoNumber < 1 || pdoNumber > 512}
+                onClick={readMapping}>读取映射</ActionButton>
+              <ActionButton disabled={busy || !canInterface} onClick={readAllMappings}>
+                读取全部 {direction.toUpperCase()}1–4
+              </ActionButton>
+            </div>
+            {mappingPending && <p role="status">等待读取 PDO 映射…</p>}
+            {mappingError && <p role="alert">{mappingError}</p>}
+          </section>
           </div>
         </div>
+        {visibleMappings.length > 0 && (
+          <section className="pdo-results" aria-labelledby="pdo-results-heading">
+            <div className="pdo-editor-head">
+              <h3 id="pdo-results-heading">PDO 映射结果</h3>
+              {nodeNumber >= 1 && nodeNumber <= 127 && <span className="hint">节点 <code>0x{hex(nodeNumber)}</code></span>}
+            </div>
+            <PdoMappings mappings={visibleMappings} revision={revision} entries={entries} project={project} onBind={onBind} />
+          </section>
+        )}
       </section>
 
       <CanControls key={`${nodeNumber}:${nodeGeneration}`} canInterface={canInterface} revision={revision}

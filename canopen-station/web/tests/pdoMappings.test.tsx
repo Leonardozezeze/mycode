@@ -23,6 +23,7 @@ test('an enabled standard TPDO can match and bind without live watch information
   expect(html).toContain('帧 ID <code>0x190</code>')
   expect(html).toContain('后端未返回实时监视信息')
   expect(html).toContain('当前模板字段与设备映射一致')
+  expect(html).toContain('role="region" aria-label="TPDO1 映射字段" tabindex="0"')
   expect(html).toContain('<button type="button">添加为信号</button>')
 })
 

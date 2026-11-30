@@ -128,28 +128,30 @@ export function PdoMappings({ mappings, revision, entries, project, onBind }: {
               : <>模板采集此 TPDO 使用预定义帧 ID <code>0x{hex(expectedId, 3)}</code>，与设备不同。</>}</p>}
             {bound.length > 0 && <p>{differentFields.length === 0 ? '当前模板字段与设备映射一致'
               : `设备映射中找不到以下模板信号的对象地址及位段组合 · ${differentFields.map((signal) => signal.name || signal.id).join('、')}`}</p>}
-            <table>
-              <thead><tr><th>对象</th><th>位偏移</th><th>位宽</th>
-                {watchIndex !== undefined && <><th>解析类型</th><th>原始值</th><th>解析值</th></>}
-                {isTpdo && <th>模板</th>}</tr></thead>
-              <tbody>{fields.map((field, index) => <tr key={field.key}>
-                <td><code>{address(field)}</code>{field.name && ` ${field.name}`}</td><td>{field.offset}</td><td>{field.bits}</td>
-                {watchIndex !== undefined && <>
-                  <td><select aria-label={`${address(field)} 解析类型`} value={field.override}
-                    onChange={(event) => setOverrides({ ...overrides, [field.key]: event.currentTarget.value })}>
-                    <option value="auto">自动{field.edsType == null ? '' : ` · ${PDO_TYPES[field.edsType].name}`}</option>
-                    <option value="raw">原始值</option>
-                    {Object.entries(PDO_TYPES).filter(([, type]) => type.widths.includes(field.bits))
-                      .map(([value, type]) => <option key={value} value={value}>{type.name}</option>)}
-                  </select></td>
-                  <td><code>{frame?.fields[index]?.raw ?? '—'}</code></td><td>{frame?.fields[index]?.value ?? '—'}</td>
-                </>}
-                {isTpdo && <td><button type="button" disabled={!canBind} onClick={() => onBind({
-                  node: mapping.node, pdo: mapping.pdo - 1, index: `0x${hex(field.index, 4)}`,
-                  subindex: field.subindex, offset: field.offset, bits: field.bits,
-                })}>添加为信号</button></td>}
-              </tr>)}</tbody>
-            </table>
+            <div className="diagnostics-mapping-table" role="region" aria-label={`${mapping.direction.toUpperCase()}${mapping.pdo} 映射字段`} tabIndex={0}>
+              <table>
+                <thead><tr><th>对象</th><th>位偏移</th><th>位宽</th>
+                  {watchIndex !== undefined && <><th>解析类型</th><th>原始值</th><th>解析值</th></>}
+                  {isTpdo && <th>模板</th>}</tr></thead>
+                <tbody>{fields.map((field, index) => <tr key={field.key}>
+                  <td><code>{address(field)}</code>{field.name && ` ${field.name}`}</td><td>{field.offset}</td><td>{field.bits}</td>
+                  {watchIndex !== undefined && <>
+                    <td><select aria-label={`${address(field)} 解析类型`} value={field.override}
+                      onChange={(event) => setOverrides({ ...overrides, [field.key]: event.currentTarget.value })}>
+                      <option value="auto">自动{field.edsType == null ? '' : ` · ${PDO_TYPES[field.edsType].name}`}</option>
+                      <option value="raw">原始值</option>
+                      {Object.entries(PDO_TYPES).filter(([, type]) => type.widths.includes(field.bits))
+                        .map(([value, type]) => <option key={value} value={value}>{type.name}</option>)}
+                    </select></td>
+                    <td><code>{frame?.fields[index]?.raw ?? '—'}</code></td><td>{frame?.fields[index]?.value ?? '—'}</td>
+                  </>}
+                  {isTpdo && <td><button type="button" disabled={!canBind} onClick={() => onBind({
+                    node: mapping.node, pdo: mapping.pdo - 1, index: `0x${hex(field.index, 4)}`,
+                    subindex: field.subindex, offset: field.offset, bits: field.bits,
+                  })}>添加为信号</button></td>}
+                </tr>)}</tbody>
+              </table>
+            </div>
           </div>
         )
       })}
