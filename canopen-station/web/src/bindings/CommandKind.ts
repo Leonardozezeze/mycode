@@ -3,4 +3,4 @@
 /**
  * 快捷指令类型。
  */
-export type CommandKind = "sdoWrite" | "sdoRead" | "rpdoSend" | "nmt" | "syncOnce" | "syncStart" | "syncStop" | "uartText" | "uartHex";
+export type CommandKind = "sdoWrite" | "sdoRead" | "rpdoSend" | "nmt" | "syncOnce" | "syncStart" | "syncStop" | "uartText" | "uartHex" | "sequence";

@@ -210,6 +210,14 @@ export function TemplateForms({ project, selection, onSelect, onChange, busy }: 
               return
             }
           }
+          if (kind === 'command') {
+            const dependents = project.commands.filter((candidate) =>
+              candidate.kind === 'sequence' && candidate.steps?.includes(item.id))
+            if (dependents.length) {
+              setError(`此指令仍被组合指令「${dependents.map((candidate) => candidate.label).join('」「')}」引用，请先编辑组合指令移除该步骤。`)
+              return
+            }
+          }
           const message = kind === 'signal' ? '删除信号及其图表绑定和关联状态卡？' : '删除此项？'
           if (window.confirm(message)) remove(kind, item.id)
         }}>删除</button>
@@ -261,7 +269,12 @@ export function TemplateForms({ project, selection, onSelect, onChange, busy }: 
         <section>
           <h3>快捷指令</h3>
           <ActionButton icon="add" onClick={() => select({ kind: 'command' })}>新建快捷指令</ActionButton>
-          {renderItems('command', project.commands, (item) => `${item.label || item.id} · ${commandLabel(item)}`)}
+          {renderItems('command', project.commands, (item) => [
+            item.label || item.id,
+            commandLabel(item),
+            item.promptForNode ? '运行时输入节点' : '',
+            item.promptForValue ? '运行时输入写入值' : '',
+          ].filter(Boolean).join(' · '))}
         </section>
       </div>
       {selection?.kind === 'signal' && (
@@ -363,10 +376,10 @@ export function TemplateForms({ project, selection, onSelect, onChange, busy }: 
         </form>
       )}
       {selection?.kind === 'command' && (
-        <TemplateCommandForm key={selection.id ?? 'new-command'} command={command} onCancel={() => select(null)}
+        <TemplateCommandForm key={selection.id ?? 'new-command'} command={command} commands={project.commands} onCancel={() => select(null)}
           onSubmit={(event) => submit(event, (data) => {
             const id = command?.id ?? freshId('command', project.commands)
-            save({ ...project, commands: upsert(project.commands, readCommand(data, id, command)) })
+            save({ ...project, commands: upsert(project.commands, readCommand(data, id, command, project.commands)) })
           })} />
       )}
       {error && <p role="alert">{error}</p>}

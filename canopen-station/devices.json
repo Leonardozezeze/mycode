@@ -18,12 +18,15 @@
       "note": ""
     },
     {
-      "id": "YTCH CANopen servo drive",
-      "name": "YTCH CANopen servo drive",
+      "id": "Servo",
+      "name": "Servo",
       "vendorName": "YTCH",
       "productName": "YTCH CANopen servo drive",
+      "vendorId": 251658255,
+      "productCode": 261,
       "revision": 0,
-      "eds": "YTCH CANopen servo drive.eds",
+      "deviceType": 131474,
+      "eds": "Servo.eds",
       "note": ""
     }
   ],
@@ -44,10 +47,10 @@
     },
     {
       "interface": "can0",
-      "node": 18,
-      "device": "YTCH CANopen servo drive",
+      "node": 1,
+      "device": "Servo",
       "note": "",
-      "confirmed": true
+      "confirmed": false
     }
   ]
 }

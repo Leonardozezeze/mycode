@@ -1,12 +1,13 @@
 {
   "format": 1,
   "name": "进料机组（vcan 演示）",
+  "devices": [],
   "signals": [
     {
       "id": "sig-impurity",
       "name": "含杂率",
-      "key": "impurity_rate",
       "unit": "%",
+      "key": "impurity_rate",
       "source": "canopenTpdo",
       "address": {
         "node": 5,
@@ -17,14 +18,17 @@
         "bits": 32
       },
       "dataType": "0x0008",
-      "scale": 100,
-      "decimals": 2
+      "scale": 100.0,
+      "bias": 0.0,
+      "decimals": 2,
+      "visible": true,
+      "recorded": true
     },
     {
       "id": "sig-crush",
       "name": "破碎率",
-      "key": "crush_rate",
       "unit": "%",
+      "key": "crush_rate",
       "source": "canopenTpdo",
       "address": {
         "node": 5,
@@ -35,14 +39,17 @@
         "bits": 32
       },
       "dataType": "0x0008",
-      "scale": 100,
-      "decimals": 2
+      "scale": 100.0,
+      "bias": 0.0,
+      "decimals": 2,
+      "visible": true,
+      "recorded": true
     },
     {
       "id": "sig-rpm",
       "name": "实际转速",
-      "key": "motor_speed",
       "unit": "rpm",
+      "key": "motor_speed",
       "source": "canopenTpdo",
       "address": {
         "node": 5,
@@ -53,14 +60,17 @@
         "bits": 32
       },
       "dataType": "0x0004",
-      "scale": 1,
-      "decimals": 0
+      "scale": 1.0,
+      "bias": 0.0,
+      "decimals": 0,
+      "visible": true,
+      "recorded": true
     },
     {
       "id": "sig-target-rpm",
       "name": "目标转速",
-      "key": "target_speed",
       "unit": "rpm",
+      "key": "target_speed",
       "source": "canopenTpdo",
       "address": {
         "node": 5,
@@ -71,8 +81,11 @@
         "bits": 32
       },
       "dataType": "0x0004",
-      "scale": 1,
-      "decimals": 0
+      "scale": 1.0,
+      "bias": 0.0,
+      "decimals": 0,
+      "visible": true,
+      "recorded": true
     },
     {
       "id": "sig-run-state",
@@ -88,24 +101,45 @@
         "bits": 8
       },
       "dataType": "0x0005",
+      "scale": 1.0,
+      "bias": 0.0,
       "decimals": 0,
       "visible": false,
+      "recorded": true,
       "valueMap": [
         {
-          "value": 0,
+          "value": 0.0,
           "text": "待机"
         },
         {
-          "value": 1,
+          "value": 1.0,
           "text": "运行",
           "color": "#46A758"
         },
         {
-          "value": 2,
+          "value": 2.0,
           "text": "故障",
           "color": "#E5484D"
         }
       ]
+    },
+    {
+      "id": "signal-1",
+      "name": "转速查",
+      "unit": "rpm",
+      "source": "derived",
+      "dataType": "0x0000",
+      "scale": 1.0,
+      "bias": 0.0,
+      "decimals": 2,
+      "visible": true,
+      "recorded": true,
+      "derived": {
+        "left": "sig-target-rpm",
+        "right": "sig-rpm",
+        "operation": "subtract",
+        "maxSkewMs": 100
+      }
     }
   ],
   "charts": [
@@ -117,9 +151,10 @@
         "sig-crush"
       ],
       "autoY": false,
-      "yMin": 0,
-      "yMax": 20,
-      "weight": 1
+      "yMin": 0.0,
+      "yMax": 20.0,
+      "weight": 1,
+      "visible": true
     },
     {
       "id": "chart-speed",
@@ -129,9 +164,10 @@
         "sig-target-rpm"
       ],
       "autoY": false,
-      "yMin": 0,
-      "yMax": 3000,
-      "weight": 1
+      "yMin": 0.0,
+      "yMax": 3000.0,
+      "weight": 1,
+      "visible": true
     }
   ],
   "cards": [
@@ -140,6 +176,7 @@
       "title": "含杂率",
       "signalId": "sig-impurity",
       "aggregate": "latest",
+      "useValueMap": true,
       "showUnit": true
     },
     {
@@ -147,6 +184,7 @@
       "title": "平均含杂率",
       "signalId": "sig-impurity",
       "aggregate": "average",
+      "useValueMap": true,
       "showUnit": true
     },
     {
@@ -154,6 +192,7 @@
       "title": "实际转速",
       "signalId": "sig-rpm",
       "aggregate": "latest",
+      "useValueMap": true,
       "showUnit": true
     },
     {
@@ -163,6 +202,14 @@
       "aggregate": "latest",
       "useValueMap": true,
       "showUnit": false
+    },
+    {
+      "id": "card-1",
+      "title": "转速查",
+      "signalId": "signal-1",
+      "aggregate": "latest",
+      "useValueMap": true,
+      "showUnit": true
     }
   ],
   "commands": [
@@ -172,7 +219,35 @@
       "kind": "sdoRead",
       "node": "0x05",
       "index": "0x1000",
-      "subindex": 0
+      "subindex": 0,
+      "valueText": "",
+      "pdoNumber": 0,
+      "fieldValues": [],
+      "nmtCommand": 0,
+      "syncPeriodMs": 100,
+      "syncOverflow": 0,
+      "payload": "",
+      "appendNewline": true,
+      "requireConfirm": false,
+      "confirmText": ""
+    },
+    {
+      "id": "command-1",
+      "label": "fka",
+      "kind": "uartText",
+      "node": "0x00",
+      "index": "0x0000",
+      "subindex": 0,
+      "valueText": "",
+      "pdoNumber": 0,
+      "fieldValues": [],
+      "nmtCommand": 0,
+      "syncPeriodMs": 100,
+      "syncOverflow": 0,
+      "payload": "vvvkljfa",
+      "appendNewline": true,
+      "requireConfirm": true,
+      "confirmText": ""
     }
   ]
 }

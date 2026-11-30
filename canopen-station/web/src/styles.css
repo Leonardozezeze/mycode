@@ -1505,9 +1505,23 @@ code {
 }
 
 .command-section > h3 {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
   margin: 0 0 8px;
   color: var(--accent);
   font-size: 15px;
+}
+
+.command-connection {
+  color: var(--warn);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.command-connection.is-ready {
+  color: var(--ok);
 }
 
 .command-group {
@@ -1718,6 +1732,69 @@ code {
 
 .template-form input[type="number"] {
   width: 86px;
+}
+
+.template-form > .hint {
+  flex-basis: 100%;
+  margin: 0;
+}
+
+.sequence-builder {
+  display: grid;
+  flex-basis: 100%;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg);
+}
+
+.sequence-builder > p {
+  margin: 0;
+}
+
+.sequence-add {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px;
+}
+
+.sequence-add label {
+  display: grid;
+  gap: 4px;
+  min-width: min(100%, 220px);
+}
+
+.sequence-steps {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sequence-steps li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.sequence-steps li > span {
+  flex: 1;
+  min-width: min(100%, 180px);
+  overflow-wrap: anywhere;
+}
+
+.sequence-step-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
 }
 
 .template-json {

@@ -16,6 +16,7 @@ const KINDS = {
   syncStop: '停止周期 SYNC',
   uartText: 'UART 文本',
   uartHex: 'UART 十六进制',
+  sequence: '组合指令（按顺序执行）',
 } satisfies Record<Kind, string>
 
 const formText = (data: FormData, key: string) => String(data.get(key) ?? '').trim()
@@ -23,6 +24,8 @@ const hex = (value: number, width: number) => `0x${value.toString(16).toUpperCas
 const isSdo = (kind: Kind) => kind === 'sdoRead' || kind === 'sdoWrite'
 const isSync = (kind: Kind) => kind === 'syncOnce' || kind === 'syncStart' || kind === 'syncStop'
 const isUart = (kind: Kind) => kind === 'uartText' || kind === 'uartHex'
+const isSequence = (kind: Kind) => kind === 'sequence'
+const hasNodeTarget = (kind: Kind) => !isSync(kind) && !isUart(kind) && !isSequence(kind)
 
 function integer(text: string, min: number, max: number, label: string) {
   if (!/^(?:\d+|0x[\da-f]+)$/i.test(text)) throw new Error(`${label}请输入整数`)
@@ -35,7 +38,12 @@ export function commandLabel(command: CommandDraft) {
   return KINDS[command.kind ?? 'sdoRead']
 }
 
-export function readCommand(data: FormData, id: string, previous?: CommandDraft): CommandDraft {
+export function readCommand(
+  data: FormData,
+  id: string,
+  previous?: CommandDraft,
+  availableCommands: CommandDraft[] = [],
+): CommandDraft {
   const kind = formText(data, 'kind') as Kind
   const label = formText(data, 'label')
   if (!label) throw new Error('请填写指令名称')
@@ -44,9 +52,13 @@ export function readCommand(data: FormData, id: string, previous?: CommandDraft)
     ...previous, id, label, kind,
     requireConfirm: kind !== 'sdoRead' || data.has('requireConfirm'),
     confirmText: formText(data, 'confirmText'),
+    promptForNode: hasNodeTarget(kind) && data.has('promptForNode'),
+    promptForValue: kind === 'sdoWrite' && data.has('promptForValue'),
   }
-  if (!isSync(kind) && !isUart(kind)) {
-    command.node = hex(integer(formText(data, 'commandNode'), 1, 127, '节点 ID'), 2)
+  if (hasNodeTarget(kind)) {
+    command.node = command.promptForNode
+      ? hex(0, 2)
+      : hex(integer(formText(data, 'commandNode'), 1, 127, '节点 ID'), 2)
   }
   if (isSdo(kind)) {
     const index = formText(data, 'commandIndex')
@@ -55,8 +67,8 @@ export function readCommand(data: FormData, id: string, previous?: CommandDraft)
     command.subindex = integer(formText(data, 'commandSubindex'), 0, 255, 'Subindex')
   }
   if (kind === 'sdoWrite') {
-    command.valueText = formText(data, 'valueText')
-    if (!command.valueText) throw new Error('请填写 SDO 写入值')
+    command.valueText = command.promptForValue ? '' : formText(data, 'valueText')
+    if (!command.promptForValue && !command.valueText) throw new Error('请填写 SDO 写入值')
   }
   if (kind === 'nmt') {
     command.nmtCommand = Number(formText(data, 'nmtCommand'))
@@ -87,30 +99,75 @@ export function readCommand(data: FormData, id: string, previous?: CommandDraft)
     command.payload = payload
     command.appendNewline = kind === 'uartText' && data.has('appendNewline')
   }
+  command.steps = isSequence(kind) ? data.getAll('sequenceStep').map(String) : []
+  const updatedCommands = [...availableCommands.filter((item) => item.id !== id), command]
+  validateSequences(updatedCommands)
   return command
 }
 
-export function TemplateCommandForm({ command, onSubmit, onCancel }: {
+function validateSequences(commands: CommandDraft[]) {
+  for (const sequence of commands.filter((item) => item.kind === 'sequence')) {
+    const steps = sequence.steps ?? []
+    if (steps.length < 2 || steps.length > 32) throw new Error('组合指令需要 2–32 个步骤')
+    if (new Set(steps).size !== steps.length) throw new Error('组合指令不能重复添加同一条指令')
+    for (const stepId of steps) {
+      const matches = commands.filter((item) => item.id === stepId)
+      if (matches.length !== 1) throw new Error(`组合指令引用的指令不存在或 ID 重复：${stepId}`)
+      const step = matches[0]
+      if (step.kind === 'sequence' || step.kind?.startsWith('uart') || step.promptForNode || step.promptForValue) {
+        throw new Error('组合指令只能包含单条 CAN 指令')
+      }
+    }
+  }
+}
+
+export function TemplateCommandForm({ command, commands, onSubmit, onCancel }: {
   command?: CommandDraft
+  commands: CommandDraft[]
   onSubmit: (event: FormEvent<HTMLFormElement>) => void
   onCancel: () => void
 }) {
   const [kind, setKind] = useState<Kind>(command?.kind ?? 'sdoRead')
-  const sync = isSync(kind)
-  const uart = isUart(kind)
+  const [promptForNode, setPromptForNode] = useState(command?.promptForNode ?? false)
+  const [promptForValue, setPromptForValue] = useState(command?.promptForValue ?? false)
+  const [steps, setSteps] = useState(command?.steps ?? [])
+  const [stepToAdd, setStepToAdd] = useState('')
+  const nodeTarget = hasNodeTarget(kind)
+  const sequenceCommands = commands.filter((item) => item.id !== command?.id
+    && item.kind !== 'sequence' && !item.kind?.startsWith('uart')
+    && !item.promptForNode && !item.promptForValue)
   return (
     <form className="template-form" onSubmit={onSubmit}>
       <h3>{command ? '编辑快捷指令' : '新建快捷指令'}</h3>
       <label>指令名称 <input name="label" required defaultValue={command?.label ?? ''} /></label>
-      <label>类型 <select name="kind" value={kind} onChange={(event) => setKind(event.target.value as Kind)}>
+      <label>类型 <select name="kind" value={kind} onChange={(event) => {
+        const next = event.target.value as Kind
+        setKind(next)
+        if (!hasNodeTarget(next)) setPromptForNode(false)
+        if (next !== 'sdoWrite') setPromptForValue(false)
+      }}>
         {Object.entries(KINDS).map(([value, title]) => <option key={value} value={value}>{title}</option>)}
       </select></label>
-      {!sync && !uart && <label>目标节点 ID <input name="commandNode" required defaultValue={Number(command?.node) ? command?.node : ''} placeholder="例如 0x10" /></label>}
+      {nodeTarget && <>
+        <Checkbox name="promptForNode" checked={promptForNode} onChange={(event) => setPromptForNode(event.target.checked)}>
+          执行时输入节点 ID
+        </Checkbox>
+        {promptForNode
+          ? <p className="hint">每次执行时输入节点 ID，可复用到不同设备。</p>
+          : <label>目标节点 ID <input name="commandNode" required defaultValue={Number(command?.node) ? command?.node : ''} placeholder="例如 0x10" /></label>}
+      </>}
       {isSdo(kind) && <>
         <label>Index <input name="commandIndex" required defaultValue={command?.index ?? '0x1000'} /></label>
         <label>Subindex <input name="commandSubindex" required defaultValue={command?.subindex ?? 0} /></label>
       </>}
-      {kind === 'sdoWrite' && <label>写入值 <input name="valueText" required defaultValue={command?.valueText ?? ''} placeholder="未知类型时填字节，如 96 00" /></label>}
+      {kind === 'sdoWrite' && <>
+        <Checkbox name="promptForValue" checked={promptForValue} onChange={(event) => setPromptForValue(event.target.checked)}>
+          执行时输入写入值
+        </Checkbox>
+        {promptForValue
+          ? <p className="hint">每次执行时输入写入值；已知对象类型会按设备字典校验，未知类型需输入 1–4 字节 HEX。</p>
+          : <label>写入值 <input name="valueText" required defaultValue={command?.valueText ?? ''} placeholder="未知类型时填字节，如 96 00" /></label>}
+      </>}
       {kind === 'nmt' && <label>NMT 操作 <select name="nmtCommand" defaultValue={command?.nmtCommand || 1}>
         {NMT_MODES.map(([code, title]) => <option key={code} value={code}>{title}</option>)}
       </select></label>}
@@ -133,6 +190,55 @@ export function TemplateCommandForm({ command, onSubmit, onCancel }: {
           <Checkbox name="appendNewline" defaultChecked={command?.appendNewline !== false}>末尾追加换行</Checkbox>
         )}
       </>}
+      {isSequence(kind) && (
+        <div className="sequence-builder">
+          <p className="hint">按顺序执行 2–32 条固定参数 CAN 指令；遇到失败会立即停止，不会自动回滚已完成步骤。</p>
+          <div className="sequence-add">
+            <label>添加 CAN 指令
+              <select value={stepToAdd} onChange={(event) => setStepToAdd(event.target.value)}>
+                <option value="">选择指令</option>
+                {sequenceCommands.filter((item) => !steps.includes(item.id)).map((item) => (
+                  <option key={item.id} value={item.id}>{item.label} · {commandLabel(item)}</option>
+                ))}
+              </select>
+            </label>
+            <button type="button" disabled={!stepToAdd || steps.length >= 32} onClick={() => {
+              setSteps((current) => [...current, stepToAdd])
+              setStepToAdd('')
+            }}>添加步骤</button>
+          </div>
+          {steps.length === 0 ? <p className="hint">尚未添加步骤。</p> : (
+            <ol className="sequence-steps">
+              {steps.map((stepId, index) => {
+                const step = commands.find((item) => item.id === stepId)
+                return (
+                  <li key={`${stepId}-${index}`}>
+                    <input type="hidden" name="sequenceStep" value={stepId} />
+                    <span>{index + 1}. {step ? `${step.label} · ${commandLabel(step)}` : `未知指令 (${stepId})`}</span>
+                    <div className="sequence-step-actions">
+                      <button type="button" disabled={index === 0} onClick={() => setSteps((current) => {
+                        const next = [...current]
+                        const previous = next[index - 1]
+                        next[index - 1] = next[index]
+                        next[index] = previous
+                        return next
+                      })}>上移</button>
+                      <button type="button" disabled={index === steps.length - 1} onClick={() => setSteps((current) => {
+                        const next = [...current]
+                        const following = next[index + 1]
+                        next[index + 1] = next[index]
+                        next[index] = following
+                        return next
+                      })}>下移</button>
+                      <button type="button" onClick={() => setSteps((current) => current.filter((_, position) => position !== index))}>移除</button>
+                    </div>
+                  </li>
+                )
+              })}
+            </ol>
+          )}
+        </div>
+      )}
       <Checkbox key={kind} name="requireConfirm" defaultChecked={kind !== 'sdoRead' || command?.requireConfirm === true}
         disabled={kind !== 'sdoRead'}>执行前确认</Checkbox>
       <label>确认提示 <input name="confirmText" defaultValue={command?.confirmText ?? ''} /></label>

@@ -16,4 +16,16 @@ valueText: string, pdoNumber: number, fieldValues: Array<string>,
 /**
  * NMT 命令：1 启动 / 2 停止 / 128 预操作 / 129 复位节点 / 130 复位通信
  */
-nmtCommand: number, syncPeriodMs: number, syncOverflow: number, payload: string, appendNewline: boolean, requireConfirm: boolean, confirmText: string, };
+nmtCommand: number, syncPeriodMs: number, syncOverflow: number, payload: string, appendNewline: boolean, 
+/**
+ * 组合流程中按顺序执行的 CAN 指令 ID。
+ */
+steps: Array<string>, 
+/**
+ * 执行时提示输入目标节点 ID。
+ */
+promptForNode: boolean, 
+/**
+ * SDO 写入时提示输入写入值。
+ */
+promptForValue: boolean, requireConfirm: boolean, confirmText: string, };

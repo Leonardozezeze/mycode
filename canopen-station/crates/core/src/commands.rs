@@ -79,6 +79,10 @@ pub struct Request {
     revision: u64,
     #[serde(default)]
     confirmed: bool,
+    #[serde(default)]
+    node: Option<u8>,
+    #[serde(default)]
+    value_text: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -113,6 +117,35 @@ pub(crate) fn check_revision(state: &AppState, expected: u64) -> Result<(), ApiE
     Ok(())
 }
 
+fn apply_runtime_inputs(
+    command: &mut CommandDefinition,
+    request: &Request,
+) -> Result<(), ApiError> {
+    if command.prompt_for_node {
+        let node = request
+            .node
+            .ok_or_else(|| invalid("请提供运行时目标节点 ID"))?;
+        if !(1..=127).contains(&node) {
+            return Err(invalid("运行时目标节点 ID 必须在 1–127 之间"));
+        }
+        command.node = node;
+    } else if request.node.is_some() {
+        return Err(invalid("此指令不接受运行时节点 ID"));
+    }
+    if command.prompt_for_value {
+        let value = request
+            .value_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| invalid("请提供运行时 SDO 写入值"))?;
+        command.value_text = value.to_owned();
+    } else if request.value_text.is_some() {
+        return Err(invalid("此指令不接受运行时写入值"));
+    }
+    Ok(())
+}
+
 pub async fn execute(
     State(state): State<AppState>,
     Json(request): Json<Request>,
@@ -124,7 +157,7 @@ pub async fn execute(
             "已有快捷指令在执行，请稍后再试".into(),
         )
     })?;
-    let (project, command) = {
+    let (project, mut command) = {
         let snapshot = state
             .snapshot
             .lock()
@@ -146,12 +179,99 @@ pub async fn execute(
         }
         (project, command)
     };
+    apply_runtime_inputs(&mut command, &request)?;
     if (command.require_confirm || command.kind != CommandKind::SdoRead) && !request.confirmed {
         return Err((
             StatusCode::PRECONDITION_FAILED,
             "请确认目标和指令内容后再执行".into(),
         ));
     }
+    if command.kind == CommandKind::Sequence {
+        return execute_sequence(&state, &mut control, &project, &command).await;
+    }
+    execute_one(&state, &mut control, &project, &command).await
+}
+
+async fn execute_sequence(
+    state: &AppState,
+    control: &mut Control,
+    project: &ProjectConfig,
+    command: &CommandDefinition,
+) -> Result<Json<Outcome>, ApiError> {
+    if !(2..=32).contains(&command.steps.len()) {
+        return Err(invalid("组合指令需要 2–32 个步骤"));
+    }
+    let mut completed = Vec::with_capacity(command.steps.len());
+    for (index, step_id) in command.steps.iter().enumerate() {
+        let mut matches = project.commands.iter().filter(|item| item.id == *step_id);
+        let step = matches
+            .next()
+            .ok_or_else(|| invalid("组合指令引用了不存在的指令"))?;
+        if matches.next().is_some() {
+            return Err(invalid("组合指令引用了重复的指令 ID"));
+        }
+        if matches!(
+            step.kind,
+            CommandKind::Sequence | CommandKind::UartText | CommandKind::UartHex
+        ) {
+            return Err(invalid("组合指令只能包含单条 CAN 指令"));
+        }
+        match execute_one(state, control, project, step).await {
+            Ok(result) => {
+                let raw = result
+                    .0
+                    .raw
+                    .map(|bytes| {
+                        bytes
+                            .iter()
+                            .map(|byte| format!("{byte:02X}"))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .map(|bytes| format!(" · {bytes}"))
+                    .unwrap_or_default();
+                completed.push(format!(
+                    "{}. {}：{}{raw}",
+                    index + 1,
+                    step.label,
+                    result.0.message
+                ));
+            }
+            Err((status, message)) => {
+                let prior = if completed.is_empty() {
+                    "没有步骤完成".to_owned()
+                } else {
+                    format!(
+                        "前 {} 步已执行且不会自动回滚：\n{}",
+                        completed.len(),
+                        completed.join("\n")
+                    )
+                };
+                return Err((
+                    status,
+                    format!(
+                        "组合指令「{}」第 {} 步「{}」失败；{prior}\n原因：{message}",
+                        command.label,
+                        index + 1,
+                        step.label
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(outcome(format!(
+        "组合指令「{}」完成：\n{}",
+        command.label,
+        completed.join("\n")
+    )))
+}
+
+async fn execute_one(
+    state: &AppState,
+    control: &mut Control,
+    project: &ProjectConfig,
+    command: &CommandDefinition,
+) -> Result<Json<Outcome>, ApiError> {
     if command.node == 0
         && matches!(
             command.kind,
@@ -217,18 +337,19 @@ pub async fn execute(
             )
             .await
         }
-        CommandKind::SyncOnce => sync_once(&control, &socket).await,
+        CommandKind::SyncOnce => sync_once(control, &socket).await,
         CommandKind::SyncStart => {
             start_sync(
-                &state,
-                &mut control,
+                state,
+                control,
                 socket,
                 command.sync_period_ms,
                 command.sync_overflow,
             )
             .await
         }
-        CommandKind::SyncStop => Ok(stop_sync(&mut control).await),
+        CommandKind::SyncStop => Ok(stop_sync(control).await),
+        CommandKind::Sequence => Err(invalid("组合指令不能作为单条 CAN 指令执行")),
         _ => Err((StatusCode::NOT_IMPLEMENTED, "该指令类型暂未接入".into())),
     }
 }
@@ -578,5 +699,81 @@ mod tests {
     #[test]
     fn non_uart_kind_is_rejected() {
         assert!(uart_payload(&uart(CommandKind::SdoRead, "x", false)).is_err());
+    }
+
+    #[test]
+    fn runtime_inputs_override_only_enabled_parameters() {
+        let mut command = CommandDefinition {
+            kind: CommandKind::SdoWrite,
+            prompt_for_node: true,
+            prompt_for_value: true,
+            ..Default::default()
+        };
+        let request = Request {
+            id: "speed".into(),
+            revision: 1,
+            confirmed: true,
+            node: Some(16),
+            value_text: Some(" 150 ".into()),
+        };
+
+        apply_runtime_inputs(&mut command, &request).unwrap();
+        assert_eq!(command.node, 16);
+        assert_eq!(command.value_text, "150");
+    }
+
+    #[test]
+    fn runtime_inputs_require_a_valid_node_and_nonempty_value() {
+        for node in [None, Some(0), Some(128)] {
+            let mut command = CommandDefinition {
+                prompt_for_node: true,
+                prompt_for_value: true,
+                ..Default::default()
+            };
+            let request = Request {
+                id: "speed".into(),
+                revision: 1,
+                confirmed: true,
+                node,
+                value_text: Some("150".into()),
+            };
+            assert!(apply_runtime_inputs(&mut command, &request).is_err());
+        }
+
+        let mut command = CommandDefinition {
+            prompt_for_value: true,
+            ..Default::default()
+        };
+        let request = Request {
+            id: "speed".into(),
+            revision: 1,
+            confirmed: true,
+            node: None,
+            value_text: Some("  ".into()),
+        };
+        assert!(apply_runtime_inputs(&mut command, &request).is_err());
+    }
+
+    #[test]
+    fn runtime_inputs_are_rejected_when_not_enabled() {
+        let mut command = CommandDefinition::default();
+        let request = Request {
+            id: "read".into(),
+            revision: 1,
+            confirmed: false,
+            node: Some(16),
+            value_text: None,
+        };
+        assert!(apply_runtime_inputs(&mut command, &request).is_err());
+    }
+
+    #[test]
+    fn command_request_accepts_runtime_parameter_fields() {
+        let request: Request =
+            serde_json::from_str(r#"{"id":"speed","revision":1,"node":16,"valueText":"150"}"#)
+                .unwrap();
+        assert_eq!(request.node, Some(16));
+        assert_eq!(request.value_text.as_deref(), Some("150"));
+        assert!(!request.confirmed);
     }
 }

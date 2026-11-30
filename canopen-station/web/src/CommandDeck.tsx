@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useSerialStatus } from './serial'
+import { parseNodeId } from './commandParameters'
 import type { Hello, ProjectCommand } from './station'
 import { nmtLabel } from './nmt'
 
 const isUart = (command: ProjectCommand) => command.kind.startsWith('uart')
+const isSequence = (command: ProjectCommand) => command.kind === 'sequence'
 
 interface DeviceDirectory {
   devices: { id: string; name: string }[]
@@ -11,7 +13,7 @@ interface DeviceDirectory {
 }
 
 function targetFor(command: ProjectCommand) {
-  if (command.kind.startsWith('sync') || isUart(command)) return null
+  if (command.kind.startsWith('sync') || isUart(command) || isSequence(command) || command.promptForNode) return null
   return Number(command.node)
 }
 
@@ -24,11 +26,13 @@ function hex(value: number) {
 function splitCommands(commands: ProjectCommand[]) {
   const uart: ProjectCommand[] = []
   const bus: ProjectCommand[] = []
+  const promptNode: ProjectCommand[] = []
   const unassigned: ProjectCommand[] = []
   const nodes = new Map<number, ProjectCommand[]>()
   for (const command of commands) {
     const node = targetFor(command)
     if (isUart(command)) uart.push(command)
+    else if (command.promptForNode) promptNode.push(command)
     else if (node === null) bus.push(command)
     else if (!validTarget(node)) unassigned.push(command)
     else {
@@ -37,15 +41,17 @@ function splitCommands(commands: ProjectCommand[]) {
       nodes.set(node, list)
     }
   }
-  return { uart, bus, unassigned, nodes: [...nodes].sort(([a], [b]) => a - b) }
+  return { uart, bus, promptNode, unassigned, nodes: [...nodes].sort(([a], [b]) => a - b) }
 }
 
 function describeOperation(command: ProjectCommand) {
   switch (command.kind) {
+    case 'sequence':
+      return `按顺序执行 ${command.steps?.length ?? 0} 步`
     case 'sdoRead':
       return `读 ${command.index}:${hex(command.subindex)}`
     case 'sdoWrite':
-      return `写 ${command.index}:${hex(command.subindex)} = ${command.valueText}`
+      return `写 ${command.index}:${hex(command.subindex)} = ${command.promptForValue ? '执行时输入' : command.valueText}`
     case 'nmt':
       return nmtLabel(command.nmtCommand)
     case 'rpdoSend':
@@ -64,9 +70,17 @@ function describeOperation(command: ProjectCommand) {
 }
 
 function describe(command: ProjectCommand, node: number | null) {
-  const target = isUart(command) ? '控制台串口' : node === null ? '整条总线'
+  const target = isUart(command) ? '控制台串口' : isSequence(command) ? 'CAN 流程'
+    : command.promptForNode ? '执行时输入节点' : node === null ? '整条总线'
     : validTarget(node) ? `节点 0x${hex(node)}` : '请在模板填写目标节点'
   return `${target} · ${describeOperation(command)}`
+}
+
+function sequenceSteps(command: ProjectCommand, commands: ProjectCommand[]) {
+  return (command.steps ?? []).map((id) => {
+    const matches = commands.filter((item) => item.id === id)
+    return matches.length === 1 ? matches[0] : undefined
+  })
 }
 
 export function CommandDeck({ hello, connected }: {
@@ -82,7 +96,8 @@ export function CommandDeck({ hello, connected }: {
   const interfaceName = hello?.interface
   const groups = useMemo(() => splitCommands(project?.commands ?? []), [project])
   const hasNodeCommands = groups.nodes.length > 0
-  const hasCanCommands = hasNodeCommands || groups.bus.length > 0 || groups.unassigned.length > 0
+  const hasCanCommands = hasNodeCommands || groups.bus.length > 0 || groups.promptNode.length > 0
+    || groups.unassigned.length > 0
   const readyFor = (command: ProjectCommand) => isUart(command) ? serial?.connected === true : connected
 
   useEffect(() => {
@@ -107,16 +122,58 @@ export function CommandDeck({ hello, connected }: {
   async function run(command: ProjectCommand) {
     if (!hello || !readyFor(command) || pending !== null) return
     const target = targetFor(command)
-    if (!validTarget(target)) return
+    const steps = isSequence(command) ? sequenceSteps(command, project?.commands ?? []) : []
+    if (isSequence(command) && (
+      steps.length < 2 || steps.length > 32 || steps.some((step) =>
+        !step || isSequence(step) || isUart(step) || step.promptForNode || step.promptForValue
+          || !validTarget(targetFor(step)))
+    )) return
+    if (!isSequence(command) && !validTarget(target)) return
+    let nodeOverride: number | undefined
+    if (command.promptForNode) {
+      const input = window.prompt(`${command.label}\n请输入目标节点 ID（1–127，可填十进制或 0x 十六进制）`)
+      if (input === null) return
+      nodeOverride = parseNodeId(input) ?? undefined
+      if (nodeOverride === undefined) {
+        setNotice({ text: '节点 ID 必须是 1–127 的整数，可使用十进制或 0x 十六进制。', error: true })
+        return
+      }
+    }
+    let valueOverride: string | undefined
+    if (command.promptForValue) {
+      const input = window.prompt(`${command.label}\n请输入 SDO 写入值（按对象类型填数值；类型未知时填 1–4 字节 HEX，如 AA 55）`)
+      if (input === null) return
+      valueOverride = input.trim()
+      if (!valueOverride) {
+        setNotice({ text: 'SDO 写入值不能为空。', error: true })
+        return
+      }
+    }
+    const executionCommand: ProjectCommand = {
+      ...command,
+      node: nodeOverride === undefined ? command.node : `0x${hex(nodeOverride)}`,
+      valueText: valueOverride ?? command.valueText,
+      promptForNode: false,
+      promptForValue: false,
+    }
+    const executionTarget = nodeOverride ?? target
     const confirm = command.requireConfirm || command.kind !== 'sdoRead'
-    if (confirm && !window.confirm([command.label, describe(command, target), command.confirmText].filter(Boolean).join('\n'))) return
+    const confirmation = isSequence(command)
+      ? [command.label, '即将按顺序执行以下步骤：', ...steps.flatMap((step, index) =>
+        step ? [`${index + 1}. ${step.label} · ${describe(step, targetFor(step))}`, step.confirmText] : []),
+        command.confirmText]
+      : [command.label, describe(executionCommand, executionTarget), command.confirmText]
+    if (confirm && !window.confirm(confirmation.filter(Boolean).join('\n'))) return
     setPending(command.id)
     setNotice(null)
     try {
       const response = await fetch('/api/commands/execute', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: command.id, revision: hello.revision, confirmed: confirm }),
+        body: JSON.stringify({
+          id: command.id, revision: hello.revision, confirmed: confirm,
+          node: nodeOverride, valueText: valueOverride,
+        }),
       })
       if (!response.ok) throw new Error(await response.text())
       const result = await response.json() as { message: string; raw?: number[] }
@@ -133,17 +190,25 @@ export function CommandDeck({ hello, connected }: {
     return <ul className="command-list">
       {commands.map((command, index) => {
         const target = targetFor(command)
+        const steps = isSequence(command) ? sequenceSteps(command, project?.commands ?? []) : []
+        const valid = isSequence(command)
+          ? steps.length >= 2 && steps.length <= 32 && !steps.some((step) =>
+            !step || isSequence(step) || isUart(step) || step.promptForNode || step.promptForValue
+              || !validTarget(targetFor(step)))
+          : validTarget(target)
         const ready = readyFor(command)
         return (
           <li key={`${command.id}:${index}`} className="project-actions">
             <button type="button"
-              title={!validTarget(target) || ready ? describe(command, target)
+              title={!valid || ready ? describe(command, target)
                 : isUart(command) ? '请先在「通信配置」连接串口' : '请先连接 CAN 总线'}
-              disabled={!validTarget(target) || !ready || pending !== null}
+              disabled={!valid || !ready || pending !== null}
               onClick={() => void run(command)}>
               {pending === command.id ? '执行中…' : command.label || command.id}
             </button>
-            <span className="hint">{describeOperation(command)}</span>
+            <span className="hint">{isSequence(command)
+              ? `组合流程 · ${steps.length} 步`
+              : describeOperation(command)}</span>
           </li>
         )
       })}
@@ -157,7 +222,12 @@ export function CommandDeck({ hello, connected }: {
       <div className="command-sections">
         {hasCanCommands && (
           <section className="command-section" aria-labelledby="can-command-heading">
-            <h3 id="can-command-heading">CANopen 指令</h3>
+            <h3 id="can-command-heading">
+              CANopen 指令
+              <span className={`command-connection${connected ? ' is-ready' : ''}`} role="status">
+                {connected ? 'CAN 已连接' : 'CAN 未连接 · 请前往「通信配置」连接'}
+              </span>
+            </h3>
             {groups.nodes.map(([node, commands]) => {
               const device = nodeDevices.get(node)
               const name = device ? deviceNames.get(device)?.trim() || device : ''
@@ -174,10 +244,17 @@ export function CommandDeck({ hello, connected }: {
                 {renderCommands(groups.bus)}
               </section>
             )}
+            {groups.promptNode.length > 0 && (
+              <section className="command-group">
+                <h4>通用指令</h4>
+                <p className="hint">执行时输入节点 ID，可用于不同节点。</p>
+                {renderCommands(groups.promptNode)}
+              </section>
+            )}
             {groups.unassigned.length > 0 && (
               <section className="command-group">
                 <h4>未指定节点</h4>
-                <p className="hint">请在工程模板里为这些指令填写目标节点。</p>
+                <p className="hint">这些指令尚未指定有效节点；在工程模板中启用“执行时输入节点 ID”即可用于不同节点。</p>
                 {renderCommands(groups.unassigned)}
               </section>
             )}
@@ -185,7 +262,13 @@ export function CommandDeck({ hello, connected }: {
         )}
         {groups.uart.length > 0 && (
           <section className="command-section" aria-labelledby="uart-command-heading">
-            <h3 id="uart-command-heading">UART 指令</h3>
+            <h3 id="uart-command-heading">
+              UART 指令
+              <span className={`command-connection${serial?.connected ? ' is-ready' : ''}`} role="status">
+                {serial === null ? '正在检查串口连接…'
+                  : serial.connected ? '串口已连接' : '串口未连接 · 请前往「通信配置」连接'}
+              </span>
+            </h3>
             <div className="command-group">{renderCommands(groups.uart)}</div>
           </section>
         )}

@@ -139,6 +139,8 @@ pub enum CommandKind {
     UartText,
     #[serde(rename = "uartHex")]
     UartHex,
+    #[serde(rename = "sequence")]
+    Sequence,
 }
 
 // ── 结构体 ────────────────────────────────────────────────────────────────
@@ -477,6 +479,12 @@ pub struct CommandDefinition {
     pub sync_overflow: u32,
     pub payload: String,
     pub append_newline: bool,
+    /// 组合流程中按顺序执行的 CAN 指令 ID。
+    pub steps: Vec<String>,
+    /// 执行时提示输入目标节点 ID。
+    pub prompt_for_node: bool,
+    /// SDO 写入时提示输入写入值。
+    pub prompt_for_value: bool,
     pub require_confirm: bool,
     pub confirm_text: String,
 }
@@ -500,6 +508,9 @@ impl Default for CommandDefinition {
             sync_overflow: 0,
             payload: String::new(),
             append_newline: true,
+            steps: Vec::new(),
+            prompt_for_node: false,
+            prompt_for_value: false,
             require_confirm: false,
             confirm_text: String::new(),
         }
@@ -507,11 +518,11 @@ impl Default for CommandDefinition {
 }
 
 impl CommandDefinition {
-    /// NMT 全部算破坏性；SDO 写入通信参数区（0x1000–0x1FFF）也算，
+    /// NMT 和组合指令始终要求确认；SDO 写入通信参数区（0x1000–0x1FFF）也算，
     /// 因为改 COB-ID、心跳周期会让整机联网行为变化。
     pub fn is_destructive(&self) -> bool {
         match self.kind {
-            CommandKind::Nmt => true,
+            CommandKind::Nmt | CommandKind::Sequence => true,
             CommandKind::SdoWrite => self.index >= 0x1000 && self.index < 0x2000,
             _ => false,
         }
@@ -730,6 +741,53 @@ impl ProjectConfig {
         for command in &self.commands {
             if command.node > 127 {
                 return Err(format!("指令 {} 的节点 ID 必须在 0–127 之间", command.id));
+            }
+            if command.kind == CommandKind::Sequence {
+                if !(2..=32).contains(&command.steps.len()) {
+                    return Err(format!("组合指令 {} 需要 2–32 个步骤", command.label));
+                }
+                let mut step_ids = std::collections::HashSet::new();
+                for step_id in &command.steps {
+                    if !step_ids.insert(step_id) {
+                        return Err(format!("组合指令 {} 不能重复包含同一条指令", command.label));
+                    }
+                    let mut matches = self.commands.iter().filter(|item| item.id == *step_id);
+                    let step = matches.next().ok_or_else(|| {
+                        format!("组合指令 {} 引用了不存在的指令 {step_id}", command.label)
+                    })?;
+                    if matches.next().is_some() {
+                        return Err(format!(
+                            "组合指令 {} 引用了重复 ID {step_id}",
+                            command.label
+                        ));
+                    }
+                    if matches!(
+                        step.kind,
+                        CommandKind::Sequence | CommandKind::UartText | CommandKind::UartHex
+                    ) {
+                        return Err(format!("组合指令 {} 只能包含单条 CAN 指令", command.label));
+                    }
+                    if step.prompt_for_node || step.prompt_for_value {
+                        return Err(format!(
+                            "组合指令 {} 不能包含需要运行时输入参数的指令",
+                            command.label
+                        ));
+                    }
+                }
+            }
+            if command.prompt_for_node
+                && !matches!(
+                    command.kind,
+                    CommandKind::SdoRead
+                        | CommandKind::SdoWrite
+                        | CommandKind::Nmt
+                        | CommandKind::RpdoSend
+                )
+            {
+                return Err(format!("指令 {} 不支持运行时输入节点 ID", command.label));
+            }
+            if command.prompt_for_value && command.kind != CommandKind::SdoWrite {
+                return Err(format!("指令 {} 不支持运行时输入写入值", command.label));
             }
         }
         for device in &self.devices {
@@ -1017,6 +1075,60 @@ mod tests {
         assert!(config.commands[0].require_confirm, "NMT 必须确认");
         assert!(config.commands[1].require_confirm, "通信参数区写入必须确认");
         assert!(!config.commands[2].require_confirm, "只读 SDO 不需要");
+    }
+
+    #[test]
+    fn sequence_requires_confirmation_and_round_trips_ordered_steps() {
+        let json = r#"{"format":1,"commands":[
+            {"id":"read","label":"读状态字","kind":"sdoRead","node":"0x01","index":"0x6041"},
+            {"id":"start","label":"启动节点","kind":"nmt","node":"0x01","nmtCommand":1},
+            {"id":"startup","label":"启动流程","kind":"sequence","steps":["read","start"],"requireConfirm":false}
+        ]}"#;
+        let config = ProjectConfig::from_json(json).unwrap();
+        let sequence = &config.commands[2];
+        assert!(sequence.require_confirm);
+        assert_eq!(sequence.steps, ["read", "start"]);
+        assert_eq!(
+            ProjectConfig::from_json(&config.to_json_pretty().unwrap()).unwrap(),
+            config
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_sequence_steps() {
+        for commands in [
+            r#"[{"id":"flow","kind":"sequence","steps":["missing","missing"]}]"#,
+            r#"[{"id":"a","kind":"sdoRead"},{"id":"flow","kind":"sequence","steps":["a","missing"]}]"#,
+            r#"[{"id":"a","kind":"uartText"},{"id":"flow","kind":"sequence","steps":["a","a"]}]"#,
+            r#"[{"id":"a","kind":"sdoRead"},{"id":"flow","kind":"sequence","steps":["a","a"]}]"#,
+        ] {
+            let json = format!(r#"{{"format":1,"commands":{commands}}}"#);
+            assert!(ProjectConfig::from_json(&json).is_err(), "{json}");
+        }
+    }
+
+    #[test]
+    fn validates_runtime_parameter_kinds_and_sequence_compatibility() {
+        let config = ProjectConfig::from_json(
+            r#"{"format":1,"commands":[
+                {"id":"speed","kind":"sdoWrite","promptForNode":true,"promptForValue":true}
+            ]}"#,
+        )
+        .unwrap();
+        let speed = &config.commands[0];
+        assert!(speed.prompt_for_node && speed.prompt_for_value);
+        assert_eq!(speed.node, 0, "节点由执行时输入");
+        let persisted = ProjectConfig::from_json(&config.to_json_pretty().unwrap()).unwrap();
+        assert!(persisted.commands[0].prompt_for_node && persisted.commands[0].prompt_for_value);
+
+        for commands in [
+            r#"[{"id":"uart","kind":"uartText","promptForNode":true}]"#,
+            r#"[{"id":"read","kind":"sdoRead","promptForValue":true}]"#,
+            r#"[{"id":"speed","kind":"sdoWrite","promptForValue":true},{"id":"flow","kind":"sequence","steps":["speed","speed-2"]},{"id":"speed-2","kind":"sdoRead"}]"#,
+        ] {
+            let json = format!(r#"{{"format":1,"commands":{commands}}}"#);
+            assert!(ProjectConfig::from_json(&json).is_err(), "{json}");
+        }
     }
 
     #[test]
