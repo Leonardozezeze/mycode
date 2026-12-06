@@ -11,6 +11,7 @@ use embassy_time::{Duration, Instant, Timer};
 use super::config::CANOPEN_NODE_ID;
 
 const PRODUCER_HEARTBEAT_TIME: Address = Address::new(0x1017, 0);
+const ACTUATOR_DISTANCE: Address = Address::new(0x2000, 0);
 
 pub(super) struct LocalNode<const N: usize> {
     node: Node<N>,
@@ -47,6 +48,17 @@ impl<const N: usize> LocalNode<N> {
         can_frame(self.node.heartbeat())
     }
 
+    pub(super) fn set_actuator_distance(&mut self, distance_mm: f32) -> Option<Frame> {
+        if !distance_mm.is_finite() || !(0.0..=30.0).contains(&distance_mm) {
+            return None;
+        }
+        self.node
+            .od_mut()
+            .set(ACTUATOR_DISTANCE, Value::Real32(distance_mm))
+            .ok()?;
+        self.node.tpdo(0).map(can_frame)
+    }
+
     pub(super) fn on_frame(&mut self, frame: &Frame) -> Option<Frame> {
         if frame.header().rtr() {
             return None;
@@ -65,8 +77,13 @@ impl<const N: usize> LocalNode<N> {
             self.node = Self::build_node((self.default_dictionary)());
             return Some(self.boot());
         }
-        if self.node.take_written_object() == Some(PRODUCER_HEARTBEAT_TIME) {
-            self.schedule_heartbeat();
+        if let Some(address) = self.node.take_written_object() {
+            if address == PRODUCER_HEARTBEAT_TIME {
+                self.schedule_heartbeat();
+            }
+            if (0x1400..=0x1bff).contains(&address.index) {
+                self.node.configure_pdos_from_od();
+            }
         }
         reply.map(can_frame)
     }

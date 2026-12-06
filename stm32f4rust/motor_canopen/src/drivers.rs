@@ -6,3 +6,5 @@ pub(crate) mod canopen;
 pub mod dwt;
 pub mod uart;
 pub mod ytch;
+pub mod liner_actuator;
+pub mod actuator;

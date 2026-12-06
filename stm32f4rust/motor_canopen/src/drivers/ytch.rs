@@ -42,6 +42,7 @@ pub(crate) enum DriveError {
     Canopen(CanopenError),
     UnexpectedStatus(u16),
     WrongMode { expected: i8, actual: i8 },
+    InvalidControlInput,
 }
 
 impl From<CanopenError> for DriveError {
@@ -61,6 +62,7 @@ impl fmt::Display for DriveError {
             Self::WrongMode { expected, actual } => {
                 write!(f, "operation mode {actual}, expected {expected}")
             }
+            Self::InvalidControlInput => f.write_str("invalid control input"),
         }
     }
 }

@@ -1,6 +1,7 @@
 use crate::runtime::config::uart::UART_TX_MESSAGE_BYTES;
 use core::fmt::{self, Write};
 
+mod automode_commands;
 mod can_commands;
 pub(super) mod motor_commands;
 mod system;
@@ -11,6 +12,7 @@ static COMMANDS: &[Command] = &[
     system::ECHO,
     uart_commands::UART_STATS,
     can_commands::CAN_STATS,
+    automode_commands::AUTOMODE,
     motor_commands::MOTOR,
     system::SHELL_INFO,
 ];

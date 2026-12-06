@@ -6,13 +6,16 @@ use super::config::{
     can::CAN1_BITRATE,
     uart::{UART1_BAUD_RATE, UART1_RX_DMA_BUFFER_BYTES},
 };
-use crate::drivers::uart::{UartLink, init_uart};
+use crate::drivers::{
+    liner_actuator::LinearActuator,
+    uart::{UartLink, init_uart},
+};
 use embassy_executor::Spawner;
 use embassy_stm32::{
     bind_interrupts,
     can::{self, Can, Fifo, filter::Mask32},
     dma,
-    gpio::{Level, Output, Speed},
+    gpio::{Level, Output, OutputOpenDrain, Speed},
     peripherals,
     rcc::{
         AHBPrescaler, APBPrescaler, Hse, HseMode, Pll, PllMul, PllPDiv, PllPreDiv, PllQDiv,
@@ -38,6 +41,7 @@ pub struct Devices {
     /// USART1 用于调试日志输出和调试数据接收。
     pub uart1: &'static UartLink,
     pub can: Can<'static>,
+    pub actuator: LinearActuator,
 }
 
 pub fn init(spawner: Spawner) -> Devices {
@@ -65,6 +69,10 @@ pub fn init(spawner: Spawner) -> Devices {
     // PF9/PF10 的 LED 为低电平点亮，初始化为熄灭。
     let red_led = Output::new(p.PF9, Level::High, Speed::Low);
     let green_led = Output::new(p.PF10, Level::High, Speed::Low);
+    let actuator = LinearActuator::new(
+        OutputOpenDrain::new(p.PC2, Level::High, Speed::Low),
+        OutputOpenDrain::new(p.PC3, Level::High, Speed::Low),
+    );
 
     let mut uart_config = usart::Config::default(); // 8N1
     uart_config.baudrate = UART1_BAUD_RATE;
@@ -91,5 +99,6 @@ pub fn init(spawner: Spawner) -> Devices {
         green_led,
         uart1,
         can,
+        actuator,
     }
 }

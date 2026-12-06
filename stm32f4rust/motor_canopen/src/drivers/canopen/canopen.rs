@@ -3,14 +3,16 @@
 use canopen_rs::{NmtCommand, NodeId, nmt};
 use core::future::pending;
 use embassy_executor::Spawner;
-use embassy_futures::select::{Either3, select3};
+use embassy_futures::select::{Either4, select4};
 use embassy_stm32::can::{CanRx, Frame, enums::BusError, frame::Envelope};
+use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
 use embassy_time::{Duration, Instant};
 
 use super::{
     FastSdo, Sdo, canopen_od::object_dictionary, config::CANOPEN_NMT_TX_TIMEOUT_MS,
     local_node::LocalNode, sdo_transport::SdoTransport, tasks,
 };
+use crate::comm::quality::QualitySample;
 use crate::drivers::can::CanLink;
 
 #[derive(Debug)]
@@ -24,6 +26,8 @@ pub(crate) enum CanopenError {
 pub(crate) struct Canopen {
     link: &'static CanLink,
     sdo_transport: SdoTransport,
+    quality_sample: Signal<CriticalSectionRawMutex, QualitySample>,
+    actuator_distance: Signal<CriticalSectionRawMutex, f32>,
 }
 
 impl Canopen {
@@ -31,6 +35,8 @@ impl Canopen {
         Self {
             link,
             sdo_transport: SdoTransport::new(link),
+            quality_sample: Signal::new(),
+            actuator_distance: Signal::new(),
         }
     }
 
@@ -48,6 +54,14 @@ impl Canopen {
         Sdo::new(&self.sdo_transport)
     }
 
+    pub(crate) async fn wait_quality_sample(&self) -> QualitySample {
+        self.quality_sample.wait().await
+    }
+
+    pub(crate) fn update_actuator_distance(&self, distance_mm: f32) {
+        self.actuator_distance.signal(distance_mm);
+    }
+
     /// 将 NMT Start 帧放入发送队列。
     pub(crate) fn start_node(&self, node: NodeId) -> Result<(), CanopenError> {
         let data = nmt::encode_command(NmtCommand::StartRemoteNode, node);
@@ -60,19 +74,25 @@ impl Canopen {
         let mut pending_local_tx = Some(local.boot());
 
         loop {
-            match select3(
+            match select4(
                 self.queue_local_frame(pending_local_tx),
                 local.wait_heartbeat(),
                 rx.read(),
+                self.actuator_distance.wait(),
             )
             .await
             {
-                Either3::First(()) => pending_local_tx = None,
-                Either3::Second(()) => {
+                Either4::First(()) => pending_local_tx = None,
+                Either4::Second(()) => {
                     let _ = self.link.try_send(local.heartbeat());
                 }
-                Either3::Third(event) => {
+                Either4::Third(event) => {
                     self.dispatch_receive(event, &mut local, &mut pending_local_tx)
+                }
+                Either4::Fourth(distance_mm) => {
+                    if let Some(frame) = local.set_actuator_distance(distance_mm) {
+                        self.link.send(frame).await;
+                    }
                 }
             }
         }
@@ -98,6 +118,10 @@ impl Canopen {
                 return;
             }
         };
+        if let Some(sample) = QualitySample::from_frame(&frame) {
+            self.quality_sample.signal(sample);
+            return;
+        }
         if self.sdo_transport.on_response(&frame) {
             return;
         }
