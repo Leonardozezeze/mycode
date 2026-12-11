@@ -3,3 +3,6 @@ build/
 target/
 .claude/
 .idea/
+zig-out/
+.zig-cache/
+
